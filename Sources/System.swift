@@ -17,7 +17,7 @@ struct SysStats {
     var batteryPct: Int? = nil
 }
 
-struct Proc { let pid: Int32, ppid: Int32, pgid: Int32, stat: String, rss: Double, cpu: Double, command: String }
+struct Proc { let pid: Int32, ppid: Int32, pgid: Int32, stat: String, rss: Double, cpu: Double, start: Double }
 
 final class SystemMonitor {
     private var prevTicks: [UInt32]? = nil
@@ -105,19 +105,33 @@ final class SystemMonitor {
         return s
     }
 
-    /// One `ps` call: every process with its group, run state (T = stopped), memory and CPU.
+    private var prevCPU: [Int32: (t: UInt64, at: Double)] = [:]
+    private let ticksToNs: Double = { var i = mach_timebase_info_data_t(); mach_timebase_info(&i); return Double(i.numer) / Double(i.denom) }()
+
+    /// Every process with its group, run state (T = stopped), memory and CPU (% of one core, like Activity Monitor),
+    /// read in-process through libproc (no `ps` subprocess).
     func processes() -> [Int32: Proc] {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-axo", "pid=,ppid=,pgid=,stat=,rss=,%cpu=,command="]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return [:] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-        var out: [Int32: Proc] = [:]
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            let f = line.split(separator: " ", maxSplits: 6, omittingEmptySubsequences: true)
-            guard f.count == 7, let pid = Int32(f[0]), let pp = Int32(f[1]), let pg = Int32(f[2]) else { continue }
-            out[pid] = Proc(pid: pid, ppid: pp, pgid: pg, stat: String(f[3]), rss: (Double(f[4]) ?? 0) * 1024, cpu: Double(f[5]) ?? 0, command: String(f[6]))
+        let cap = Int(proc_listallpids(nil, 0)) + 128
+        var pids = [Int32](repeating: 0, count: cap)
+        let n = Int(proc_listallpids(&pids, Int32(cap * MemoryLayout<Int32>.size)))
+        let now = ProcessInfo.processInfo.systemUptime
+        let bsz = Int32(MemoryLayout<proc_bsdinfo>.size), tsz = Int32(MemoryLayout<proc_taskinfo>.size)
+        var out: [Int32: Proc] = [:], prev: [Int32: (t: UInt64, at: Double)] = [:]
+        for pid in pids.prefix(max(0, n)) where pid > 0 {
+            var b = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, bsz) == bsz else { continue }
+            var rss = 0.0, cpu = 0.0
+            var t = proc_taskinfo()
+            if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &t, tsz) == tsz {
+                rss = Double(t.pti_resident_size)
+                let tot = t.pti_total_user + t.pti_total_system
+                if let p = prevCPU[pid], tot >= p.t, now > p.at { cpu = Double(tot - p.t) * ticksToNs / 1e9 / (now - p.at) * 100 }
+                prev[pid] = (tot, now)
+            }
+            out[pid] = Proc(pid: pid, ppid: Int32(b.pbi_ppid), pgid: Int32(b.pbi_pgid), stat: b.pbi_status == UInt32(SSTOP) ? "T" : "R",
+                            rss: rss, cpu: cpu, start: Double(b.pbi_start_tvsec) + Double(b.pbi_start_tvusec) / 1e6)
         }
+        prevCPU = prev
         return out
     }
 }
@@ -135,4 +149,15 @@ func processTree(_ procs: [Int32: Proc], root: Int32) -> [Proc] {
     return out
 }
 
-func pidAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+func procStart(_ pid: Int32) -> Double? {
+    var b = proc_bsdinfo(); let sz = Int32(MemoryLayout<proc_bsdinfo>.size)
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sz) == sz ? Double(b.pbi_start_tvsec) + Double(b.pbi_start_tvusec) / 1e6 : nil
+}
+
+/// Is this process still the one we were tracking? A pid can be reused (after a reboot, or much later): a process that
+/// started after the job did is someone else.
+func pidAlive(_ pid: Int32, startedBy t: Double? = nil) -> Bool {
+    guard kill(pid, 0) == 0 || errno == EPERM else { return false }
+    if let t = t, let s = procStart(pid), s > t + 5 { return false }
+    return true
+}

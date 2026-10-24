@@ -56,7 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.animationBehavior = .utilityWindow
         applyPrefs()
         applyMode(animated: false, initial: true)
-        if !userHidden || BEACON_FORCE_SHOW { panel.orderFrontRegardless() }
+        userHidden = false; d.set(false, forKey: "hidden")             // opening the app always shows the window
+        panel.orderFrontRegardless()
 
         ui.onModeChange = { [weak self] in self?.applyMode(animated: true) }
         ui.onHide = { [weak self] in self?.setHidden(true) }
@@ -96,6 +97,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     let statusMenu = NSMenu()
+    var hint: NSPopover?
+
+    /// A small note pointing at the menu-bar ring; goes away by itself (no dialog to dismiss).
+    func showHint(_ text: String) {
+        guard let b = item?.button else { return }
+        hint?.close()
+        let p = NSPopover(); p.behavior = .transient
+        let label = NSTextField(wrappingLabelWithString: text); label.font = .systemFont(ofSize: 12)
+        let vc = NSViewController(); let v = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 64))
+        label.frame = v.bounds.insetBy(dx: 12, dy: 10); v.addSubview(label); vc.view = v
+        p.contentViewController = vc; p.show(relativeTo: b.bounds, of: b, preferredEdge: .minY); hint = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak p] in p?.close() }
+    }
     @objc func statusClicked() {
         let e = NSApp.currentEvent
         if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true || e?.modifierFlags.contains(.option) == true {
@@ -109,7 +123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let main = NSMenu(); let appItem = NSMenuItem(); main.addItem(appItem)
         let m = NSMenu()
         m.addItem(act("Show Beacon window") { [weak self] in self?.setHidden(false) })
-        m.addItem(act("Settings…") { [weak self] in self?.openSettings() })
+        let st = act("Settings…") { [weak self] in self?.openSettings() }; st.keyEquivalent = ","
+        m.addItem(st)
         m.addItem(.separator())
         m.addItem(NSMenuItem(title: "Quit Beacon", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = m; NSApp.mainMenu = main
@@ -124,29 +139,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if h {
             panel.orderOut(nil)
             let n = d.integer(forKey: "hideHints")
-            if n < 3 {
-                d.set(n + 1, forKey: "hideHints")
-                let a = NSAlert(); a.messageText = "Beacon is still running"
-                a.informativeText = "Bring the window back any time:\n• click the Beacon ring in the menu bar\n• click Beacon in the Dock\n• press ⌃⌥B"
-                a.addButton(withTitle: "OK"); NSApp.activate(ignoringOtherApps: true); a.runModal()
-            }
+            if n < 3 { d.set(n + 1, forKey: "hideHints"); showHint("Beacon keeps running here.\nClick this ring, the Dock icon, or press ⌃⌥B to bring the window back.") }
         } else { keepOnScreen(); panel.orderFrontRegardless() }
+        store.windowVisible = panel.isVisible
     }
 
     func autoShowHide() {
         guard d.bool(forKey: "hideWhenIdle"), !userHidden else { return }
         if store.jobs.isEmpty && panel.isVisible { panel.orderOut(nil) }
         if !store.jobs.isEmpty && !panel.isVisible { panel.orderFrontRegardless() }
+        store.windowVisible = panel.isVisible
     }
 
     // MARK: preferences
 
     var lastPrefs = ""
     func applyPrefs() {
-        let key = ["opacity", "onTop", "allSpaces", "clickThrough", "appearance", "menuBarStyle", "showInDock"].map { "\(d.object(forKey: $0) ?? "")" }.joined(separator: "|")
+        let key = ["opacity", "onTop", "allSpaces", "clickThrough", "appearance", "menuBarStyle", "showInDock", "textScale"].map { "\(d.object(forKey: $0) ?? "")" }.joined(separator: "|")
         if key == lastPrefs { return }
         lastPrefs = key
         NSApp.setActivationPolicy(d.bool(forKey: "showInDock") ? .regular : .accessory)
+        if panel.minS.height != limits(ui.mode).min.height { applyMode(animated: false) }     // text size changed the slim bar's height
         panel.alphaValue = CGFloat(min(max(d.double(forKey: "opacity"), 0.3), 1))
         panel.level = d.bool(forKey: "onTop") ? .floating : .normal
         panel.collectionBehavior = d.bool(forKey: "allSpaces") ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.managed, .fullScreenAuxiliary]
@@ -164,13 +177,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func limits(_ m: Mode) -> (min: NSSize, max: NSSize) {
         let vf = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         switch m {
-        case .pill: return (NSSize(width: 220, height: 40), NSSize(width: min(1000, vf.width), height: 40))
+        case .pill: let h = pillHeight; return (NSSize(width: 220, height: h), NSSize(width: min(1000, vf.width), height: h))
         case .card: return (NSSize(width: 280, height: 110), NSSize(width: min(1000, vf.width), height: vf.height))
         case .expanded: return (NSSize(width: 320, height: 180), NSSize(width: min(1400, vf.width), height: vf.height))
         }
     }
 
-    func defaultSize(_ m: Mode) -> NSSize { m == .pill ? NSSize(width: 340, height: 40) : m == .card ? NSSize(width: 360, height: 300) : NSSize(width: 420, height: 560) }
+    var pillHeight: CGFloat { (40 * CGFloat(max(1, d.double(forKey: "textScale")))).rounded() }      // grows with the text size
+
+    func defaultSize(_ m: Mode) -> NSSize { m == .pill ? NSSize(width: 340, height: pillHeight) : m == .card ? NSSize(width: 360, height: 300) : NSSize(width: 420, height: 560) }
 
     func applyMode(animated: Bool, initial: Bool = false) {
         let m = ui.mode
@@ -183,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var size = defaultSize(m)
         if let s = d.string(forKey: "size.\(m.rawValue)") { let r = NSSizeFromString(s); if r.width > 0 { size = r } }
         size.width = min(max(size.width, lim.min.width), lim.max.width)
-        size.height = m == .pill ? 40 : min(max(size.height, lim.min.height), lim.max.height)
+        size.height = m == .pill ? pillHeight : min(max(size.height, lim.min.height), lim.max.height)
         var f: NSRect
         if initial, let s = d.string(forKey: "origin"), case let o = NSPointFromString(s), NSScreen.screens.contains(where: { $0.visibleFrame.insetBy(dx: -20, dy: -20).contains(NSPoint(x: o.x + 20, y: o.y - 20)) }) {
             f = NSRect(x: o.x, y: o.y - size.height, width: size.width, height: size.height)   // origin = saved top-left corner
@@ -274,7 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             b.image = ring(j.fraction, color: col)
             var t = ""
             if style != "icon" {
-                t = j.fraction.map { "\(Int($0 * 100))%" } ?? ""
+                t = j.percentText ?? ""
                 if style == "full" {
                     if j.state == "paused" { t += t.isEmpty ? "paused" : " · paused" }
                     else if let e = j.eta { t += (t.isEmpty ? "" : " · ") + fmtDuration(e) }
@@ -436,10 +451,27 @@ func cliPath() -> String? {
 
 func installCLI() -> String {
     let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin"] where FileManager.default.isWritableFile(atPath: d) {
+    let fm = FileManager.default
+    for d in ["/opt/homebrew/bin", "/usr/local/bin"] where fm.isWritableFile(atPath: d) {
         let p = d + "/beacon"
-        try? FileManager.default.removeItem(atPath: p)
-        do { try FileManager.default.createSymbolicLink(atPath: p, withDestinationPath: exe); return "installed: \(p)" } catch { continue }
+        try? fm.removeItem(atPath: p)
+        if (try? fm.createSymbolicLink(atPath: p, withDestinationPath: exe)) != nil { return "installed: \(p)" }
     }
-    return "no writable bin folder on PATH; link \(exe) yourself"
+    // no Homebrew: ~/.local/bin, added to the shell's PATH
+    let dir = NSHomeDirectory() + "/.local/bin", p = dir + "/beacon"
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? fm.removeItem(atPath: p)
+    guard (try? fm.createSymbolicLink(atPath: p, withDestinationPath: exe)) != nil else { return "couldn't create \(p)" }
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    if !path.split(separator: ":").contains(Substring(dir)) {
+        let rc = NSHomeDirectory() + "/.zshrc"
+        let line = "\nexport PATH=\"$HOME/.local/bin:$PATH\"   # added by Beacon\n"
+        let cur = (try? String(contentsOfFile: rc, encoding: .utf8)) ?? ""
+        if !cur.contains(".local/bin") {
+            if let h = FileHandle(forWritingAtPath: rc) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+            else { try? line.write(toFile: rc, atomically: true, encoding: .utf8) }
+            return "installed: \(p) (added ~/.local/bin to PATH in ~/.zshrc; open a new Terminal window)"
+        }
+    }
+    return "installed: \(p)"
 }

@@ -1,6 +1,7 @@
 // `beacon` command line: wrap any command and track it, watch a folder of output files, or report progress from scripts.
 import Darwin
 import Foundation
+import ImageIO
 
 let bundleID = "com.aravindh.beacon"
 
@@ -24,10 +25,12 @@ Beacon — floating progress for any long task.
   beacon clear           forget finished jobs
   beacon open            show the Beacon window
   beacon parse LOGFILE   show what Beacon reads from a saved log
+  beacon demo            a harmless 15-second job, to see how it looks
   beacon selftest        run the built-in checks
 
-Inside a wrapped command, $BEACON_JOB is the job id. A program can also print lines such as
-  BEACON_PROGRESS 0.42 · BEACON_TOTAL 240 · BEACON_DONE 17 · BEACON_STAGE encoding · BEACON_MSG text · BEACON_THUMB /path.png · BEACON_ETA 600
+Inside a wrapped command, $BEACON_JOB is the job id. A program can also print lines like these (one per line):
+  BEACON_PROGRESS 0.42        BEACON_TOTAL 240        BEACON_DONE 17         BEACON_UNIT frames
+  BEACON_STAGE encoding       BEACON_MSG any text     BEACON_THUMB /path.png BEACON_ETA 600
 or write a JSON job file into \(Paths.jobs.path) (see README).
 """
 
@@ -115,17 +118,27 @@ func cmdRun(_ a: Args) -> Int32 {
     rec.log = logURL.path
     let logFH = try? FileHandle(forWritingTo: logURL)
 
-    // output channel: a pseudo-terminal, so tools draw their progress bars as they would in a terminal
+    // Output channel: a pseudo-terminal, so tools draw their progress bars as they would in a terminal. The task gets it as
+    // its controlling terminal in a session of its own (password prompts, ^C/^Z, resizing and full-screen tools behave).
+    // When our stdout is redirected (`beacon run -- cmd > out.json`), the task's stdout goes straight there, untouched;
+    // only stderr (where tools draw progress) passes through Beacon.
     var master: Int32 = -1, slave: Int32 = -1
+    var slavePath = ""
     let stdinTTY = isatty(0) != 0
     let interactive = stdinTTY && tcgetpgrp(0) == getpgrp()       // in the foreground: we may read the keyboard
+    let stdoutDirect = isatty(1) == 0
+    var savedTTY = termios()
+    var outPipe: [Int32] = [-1, -1]                           // redirected stdout: a plain pipe we copy byte for byte (and read)
+    if stdoutDirect { guard pipe(&outPipe) == 0 else { die("pipe failed") } }
     if usePty {
         var ws = winsize()
-        if ioctl(1, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 { ws = winsize(ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0) }
-        guard openpty(&master, &slave, nil, nil, &ws) == 0 else { die("openpty failed") }
+        if ioctl(1, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 { if ioctl(2, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 { ws = winsize(ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0) } }
+        var name = [CChar](repeating: 0, count: 256)
+        guard openpty(&master, &slave, &name, nil, &ws) == 0 else { die("openpty failed") }
+        slavePath = String(cString: name)
         var t = termios(); tcgetattr(slave, &t)
-        t.c_lflag &= ~tcflag_t(ECHO)                          // our terminal already echoes what you type
-        t.c_oflag &= ~tcflag_t(ONLCR)                         // keep "\n" as is, so `beacon run ... > file` is byte-identical
+        if !interactive { t.c_lflag &= ~tcflag_t(ECHO) }      // nobody is typing; with a keyboard, the task's own echo setting rules
+        t.c_oflag &= ~tcflag_t(ONLCR)                         // keep "\n" as written
         tcsetattr(slave, TCSANOW, &t)
     } else {
         var fds: [Int32] = [0, 0]; guard pipe(&fds) == 0 else { die("pipe failed") }
@@ -134,20 +147,25 @@ func cmdRun(_ a: Args) -> Int32 {
 
     var fa: posix_spawn_file_actions_t? = nil
     posix_spawn_file_actions_init(&fa)
-    if usePty && interactive { posix_spawn_file_actions_adddup2(&fa, slave, 0) }
-    else if stdinTTY { posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) }   // in the background: never touch the keyboard
-    posix_spawn_file_actions_adddup2(&fa, slave, 1)
-    posix_spawn_file_actions_adddup2(&fa, slave, 2)
+    if usePty {
+        posix_spawn_file_actions_adddup2(&fa, slave, 2)
+        if interactive { posix_spawn_file_actions_adddup2(&fa, slave, 0) }
+        else if stdinTTY { posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) }   // in the background: never touch the keyboard
+    } else {
+        posix_spawn_file_actions_adddup2(&fa, slave, 2)
+    }
+    posix_spawn_file_actions_adddup2(&fa, stdoutDirect ? outPipe[1] : slave, 1)
     posix_spawn_file_actions_addclose(&fa, master)
     posix_spawn_file_actions_addclose(&fa, slave)
+    if stdoutDirect { posix_spawn_file_actions_addclose(&fa, outPipe[0]); posix_spawn_file_actions_addclose(&fa, outPipe[1]) }
     var attr: posix_spawnattr_t? = nil
     posix_spawnattr_init(&attr)
     var def = sigset_t(); sigemptyset(&def)
-    for s in [SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGQUIT, SIGWINCH] { sigaddset(&def, s) }
+    for s in [SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGQUIT, SIGWINCH, SIGTSTP, SIGTTIN, SIGTTOU] { sigaddset(&def, s) }
     posix_spawnattr_setsigdefault(&attr, &def)
     var none = sigset_t(); sigemptyset(&none); posix_spawnattr_setsigmask(&attr, &none)
-    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
-    posix_spawnattr_setpgroup(&attr, 0)
+    posix_spawnattr_setflags(&attr, Int16((usePty ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP) | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+    if !usePty { posix_spawnattr_setpgroup(&attr, 0) }
 
     var env = ProcessInfo.processInfo.environment
     env["BEACON_JOB"] = rec.id
@@ -160,7 +178,11 @@ func cmdRun(_ a: Args) -> Int32 {
     signal(SIGPIPE, SIG_IGN)
 
     var pid: pid_t = 0
-    let rc = posix_spawnp(&pid, argv[0], &fa, &attr, cargs, cenv)
+    // with a terminal, start through our own `_exec` helper: in its new session it makes the terminal its controlling
+    // terminal (TIOCSCTTY), then becomes the command. posix_spawn alone can't do that step.
+    let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    let hargs: [UnsafeMutablePointer<CChar>?] = usePty ? ([strdup(me), strdup("_exec")] + argv.map { strdup($0) } + [nil]) : cargs
+    let rc = usePty ? posix_spawn(&pid, me, &fa, &attr, hargs, cenv) : posix_spawnp(&pid, argv[0], &fa, &attr, cargs, cenv)
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&attr)
     if rc != 0 {
         let why = String(cString: strerror(rc))
@@ -169,9 +191,19 @@ func cmdRun(_ a: Args) -> Int32 {
         rec.save(); return 127
     }
     close(slave)
+    if stdoutDirect { close(outPipe[1]) }
     rec.pid = pid
     rec.save()
     ensureAppRunning()
+
+    // the keyboard goes to the task key by key (raw), so its prompts, hidden passwords and single-key commands work
+    let rawKeyboard = usePty && interactive
+    if rawKeyboard {
+        tcgetattr(0, &savedTTY)
+        var raw = savedTTY; cfmakeraw(&raw); raw.c_oflag |= tcflag_t(OPOST | ONLCR)   // keep our own output's line endings
+        tcsetattr(0, TCSANOW, &raw)
+    }
+    func restoreKeyboard() { if rawKeyboard { var t = savedTTY; tcsetattr(0, TCSANOW, &t) } }
 
     let parser = Locked(ProgressParser(total: rec.total, unit: rec.unit))
     let sigq = DispatchQueue(label: "beacon.signals")
@@ -191,12 +223,11 @@ func cmdRun(_ a: Args) -> Int32 {
     if usePty {
         signal(SIGWINCH, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: sigq)
-        src.setEventHandler { var ws = winsize(); if ioctl(1, TIOCGWINSZ, &ws) == 0 { _ = ioctl(master, TIOCSWINSZ, &ws); kill(-pid, SIGWINCH) } }
+        src.setEventHandler { var ws = winsize(); if ioctl(1, TIOCGWINSZ, &ws) == 0 || ioctl(2, TIOCGWINSZ, &ws) == 0 { _ = ioctl(master, TIOCSWINSZ, &ws) } }
         src.resume(); sources.append(src)
     }
 
-    // keyboard → task, when we are the foreground program (piped stdin goes to the task directly)
-    if usePty && interactive {
+    if rawKeyboard {
         Thread.detachNewThread {
             var b = [UInt8](repeating: 0, count: 4096)
             while true {
@@ -207,7 +238,8 @@ func cmdRun(_ a: Args) -> Int32 {
         }
     }
 
-    // output → our terminal, the log, and the parser
+    // output → our terminal (stderr when stdout is redirected), the log, and the parser
+    let echoFD: Int32 = stdoutDirect ? 2 : 1
     let readerDone = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
         var b = [UInt8](repeating: 0, count: 65536)
@@ -216,7 +248,7 @@ func cmdRun(_ a: Args) -> Int32 {
             let n = read(master, &b, b.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
-            if !quiet { var off = 0; while off < n { let w = b.withUnsafeBytes { write(1, $0.baseAddress! + off, n - off) }; if w <= 0 { break }; off += w } }
+            if !quiet { var off = 0; while off < n { let w = b.withUnsafeBytes { write(echoFD, $0.baseAddress! + off, n - off) }; if w <= 0 { break }; off += w } }
             logFH?.write(Data(b[0..<n]))
             for i in 0..<n {
                 let c = b[i]
@@ -231,16 +263,48 @@ func cmdRun(_ a: Args) -> Int32 {
         if !pending.isEmpty { let s = String(decoding: pending, as: UTF8.self); parser.with { $0.feed(s) } }
         readerDone.signal()
     }
+    let outDone = DispatchSemaphore(value: 0)
+    if stdoutDirect {
+        Thread.detachNewThread {
+            var b = [UInt8](repeating: 0, count: 65536)
+            var pending = [UInt8]()
+            while true {
+                let n = read(outPipe[0], &b, b.count)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                var off = 0; while off < n { let w = b.withUnsafeBytes { write(1, $0.baseAddress! + off, n - off) }; if w <= 0 { break }; off += w }
+                for i in 0..<n {
+                    let c = b[i]
+                    if c == 10 || c == 13 {
+                        if !pending.isEmpty { let s = String(decoding: pending, as: UTF8.self); parser.with { $0.feed(s) }; pending.removeAll(keepingCapacity: true) }
+                    } else if pending.count < 8192 { pending.append(c) }
+                }
+            }
+            if !pending.isEmpty { let s = String(decoding: pending, as: UTF8.self); parser.with { $0.feed(s) } }
+            outDone.signal()
+        }
+    } else { outDone.signal() }
+
+    // `beacon update $BEACON_JOB …` from inside the task arrives as a patch file; it goes through the parser as BEACON_* lines,
+    // so it can't be overwritten by our next publish
+    let patchURL = Paths.jobs.appendingPathComponent(rec.id + ".patch")
+    func applyPatch() {
+        guard let d = try? Data(contentsOf: patchURL), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        try? FileManager.default.removeItem(at: patchURL)
+        let keys = ["progress": "PROGRESS", "total": "TOTAL", "done": "DONE", "stage": "STAGE", "msg": "MSG", "thumb": "THUMB", "eta": "ETA", "unit": "UNIT"]
+        parser.with { p in for (k, tag) in keys { if let v = o[k] { p.feed("BEACON_\(tag) \(v)") } } }
+    }
 
     // publish what the parser knows, once a second, only when it changed
     let recBox = Locked(rec)
     func publish(final: Bool = false) {
+        applyPatch()
         parser.with { p in
             let ch = p.consumeChanged()
             recBox.with { r in
                 if ch || final {
                     r.progress = p.frac; r.done = p.done; r.total = p.total ?? r.total; r.unit = p.unit ?? r.unit
-                    r.stage = p.stage; r.message = p.message; r.etaSec = p.etaSec
+                    r.stage = p.stage; r.message = p.message; r.etaSec = p.etaSec; r.etaAt = p.etaAt
                     if let t = p.thumb { r.thumb = t }
                     if let o = p.outDir { r.outDir = o }
                     r.updated = Date().timeIntervalSince1970
@@ -256,18 +320,25 @@ func cmdRun(_ a: Args) -> Int32 {
 
     var status: Int32 = 0
     while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-    // grandchildren may still hold the terminal open: give the reader a moment, then stop
+    // the job isn't over while anything it started in its group is still running
+    while kill(-pid, 0) == 0 { usleep(300_000) }
     _ = readerDone.wait(timeout: .now() + 2)
+    _ = outDone.wait(timeout: .now() + 2)
     close(master)
+    if stdoutDirect { close(outPipe[0]) }
+    restoreKeyboard()
     timer.cancel()
     publish(final: true)
     try? logFH?.close()
+    try? FileManager.default.removeItem(at: patchURL)
 
     let sig = status & 0x7f
     var code: Int32
     var state: String
-    if sig == 0 { code = (status >> 8) & 0xff; state = code == 0 ? "done" : (cancelAsked.with { $0 } ? "cancelled" : "failed") }
-    else { code = 128 + sig; state = [SIGINT, SIGTERM, SIGKILL, SIGHUP].contains(sig) ? "cancelled" : "failed" }
+    if sig == 0 {
+        code = (status >> 8) & 0xff
+        state = code == 0 ? "done" : ((cancelAsked.with { $0 } || code == 130 || code == 143) ? "cancelled" : "failed")
+    } else { code = 128 + sig; state = [SIGINT, SIGTERM, SIGKILL, SIGHUP].contains(sig) ? "cancelled" : "failed" }
     recBox.with { r in
         r.state = state; r.exitCode = code; r.ended = Date().timeIntervalSince1970; r.updated = r.ended!
         if state == "done" { r.progress = 1; r.etaSec = nil }               // finished means complete, even after a reset bar
@@ -311,6 +382,16 @@ func loadOrDie(_ id: String?) -> JobRecord {
 
 func cmdUpdate(_ a: Args) -> Int32 {
     var r = loadOrDie(a.positional.first ?? ProcessInfo.processInfo.environment["BEACON_JOB"])
+    if r.kind == "run", r.state == "running", let w = r.wrapperPid, pidAlive(w) {
+        // the wrapper owns this job's file: hand it the change instead of racing it
+        var o: [String: Any] = [:]
+        for k in ["progress", "total", "done", "stage", "msg", "thumb", "eta", "unit"] { if let v = a.flags[k] { o[k] = k == "thumb" ? (v as NSString).expandingTildeInPath : v } }
+        let u = Paths.jobs.appendingPathComponent(r.id + ".patch")
+        var merged = ((try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+        merged.merge(o) { $1 }
+        if let d = try? JSONSerialization.data(withJSONObject: merged) { try? d.write(to: u, options: .atomic) }
+        return 0
+    }
     if let v = a.flags["progress"] { guard let d = Double(v) else { die("--progress must be a number") }; r.progress = d > 1 ? d / 100 : d }
     if let v = a.flags["done"] { r.done = Double(v); if a.flags["progress"] == nil { r.progress = nil } }
     if let v = a.flags["total"] { r.total = Double(v) }
@@ -386,6 +467,12 @@ func cliMain(_ args: [String]) -> Int32 {
     case "open": BEACON_FORCE_SHOW = true; ensureAppRunning()
         let o = Process(); o.executableURL = URL(fileURLWithPath: "/usr/bin/open"); o.arguments = ["-b", bundleID]; try? o.run(); o.waitUntilExit(); return 0
     case "selftest": return selfTest()
+    case "demo":                                             // a harmless 15-second "render" to see Beacon work
+        let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        return cmdRun(Args(["--quiet", "--name", "Demo render (15 s)", "--", me, "_demo"], boolFlags: ["quiet"]))
+    case "_demo": return demoRender()
+    case "_exec":                                            // internal: see runExecHelper
+        return runExecHelper(rest)
     case "uitest":                                          // drive the running window and report (see UITest.swift)
         let out = Paths.root.appendingPathComponent("uitest.json")
         try? FileManager.default.removeItem(at: out)
@@ -416,3 +503,64 @@ func cliMain(_ args: [String]) -> Int32 {
 }
 
 var BEACON_FORCE_SHOW = false
+
+/// Draws 60 small frames into a temporary folder, the way a renderer would, printing Blender-style lines.
+func demoRender() -> Int32 {
+    let dir = NSTemporaryDirectory() + "beacon-demo-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    print("TOTAL_FRAMES 60")
+    for i in 1...60 {
+        let w = 480, h = 270
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 1 }
+        let t = Double(i) / 60
+        let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [CGColor(red: 0.04, green: 0.06, blue: 0.16, alpha: 1),
+                           CGColor(red: 0.10 + 0.3 * t, green: 0.20, blue: 0.45, alpha: 1)] as CFArray, locations: [0, 1])!
+        ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: h), options: [])
+        ctx.setFillColor(CGColor(red: 0.45, green: 0.95, blue: 0.75, alpha: 1))
+        let x = 40 + (Double(w) - 120) * t
+        ctx.fillEllipse(in: CGRect(x: x, y: 95 + 40 * sin(t * 6.28), width: 60, height: 60))
+        let path = "\(dir)/frame_\(String(format: "%04d", i)).png"
+        if let img = ctx.makeImage(), let dst = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(dst, img, nil); CGImageDestinationFinalize(dst)
+        }
+        print("Fra:\(i) | Sample 64/64"); print("Saved: '\(path)'"); fflush(stdout)
+        usleep(250_000)
+    }
+    print("Demo finished: \(dir)")
+    return 0
+}
+
+/// The first process in a wrapped command's new session, like a minimal shell: it makes the terminal the session's
+/// controlling terminal, starts the command in its own process group (so Pause/Stop reach both), and stays until every
+/// process in that group has finished, so the command's background children aren't hung up when it exits.
+func runExecHelper(_ argv: [String]) -> Int32 {
+    guard !argv.isEmpty else { return 127 }
+    _ = ioctl(2, TIOCSCTTY, 0)
+    _ = tcsetpgrp(2, getpgrp())
+    for s in [SIGINT, SIGQUIT, SIGTSTP, SIGHUP, SIGTERM, SIGTTIN, SIGTTOU] { signal(s, SIG_IGN) }   // the command handles these
+    var attr: posix_spawnattr_t? = nil
+    posix_spawnattr_init(&attr)
+    var def = sigset_t(); sigemptyset(&def)
+    for s in [SIGINT, SIGQUIT, SIGTSTP, SIGHUP, SIGTERM, SIGTTIN, SIGTTOU, SIGPIPE, SIGWINCH] { sigaddset(&def, s) }
+    posix_spawnattr_setsigdefault(&attr, &def)
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+    let a: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+    var pid: pid_t = 0
+    let rc = posix_spawnp(&pid, argv[0], nil, &attr, a, environ)
+    posix_spawnattr_destroy(&attr)
+    if rc != 0 { fputs("beacon: cannot run \(argv[0]): \(String(cString: strerror(rc)))\n", stderr); return 127 }
+    var status: Int32 = 0
+    while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+    // stay until the rest of the group (its background children) is done
+    var buf = [Int32](repeating: 0, count: 256)
+    while true {
+        let n = Int(proc_listpgrppids(getpgrp(), &buf, Int32(buf.count * MemoryLayout<Int32>.size)))
+        if buf.prefix(max(0, n)).filter({ $0 > 0 && $0 != getpid() && kill($0, 0) == 0 }).isEmpty { break }
+        while waitpid(-1, nil, WNOHANG) > 0 {}              // reap any that were ours
+        usleep(300_000)
+    }
+    let sig = status & 0x7f
+    if sig != 0 { signal(sig, SIG_DFL); kill(getpid(), sig) }           // die the same way the command did
+    return (status >> 8) & 0xff
+}

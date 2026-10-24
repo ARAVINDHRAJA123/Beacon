@@ -26,6 +26,14 @@ struct BeaconConfig: Codable, Equatable {
 }
 
 struct JobVM: Identifiable, Equatable {
+    static func == (a: JobVM, b: JobVM) -> Bool {
+        a.id == b.id && a.name == b.name && a.state == b.state && a.stalled == b.stalled && a.fraction == b.fraction && a.done == b.done
+            && a.total == b.total && a.unit == b.unit && a.stage == b.stage && a.message == b.message && a.tool == b.tool
+            && a.eta.map { Int($0) } == b.eta.map { Int($0) } && a.etaRange.map { Int($0.0) } == b.etaRange.map { Int($0.0) }
+            && a.etaRange.map { Int($0.1) } == b.etaRange.map { Int($0.1) } && a.thumb == b.thumb && a.ended == b.ended
+            && a.cpu.map { Int($0) } == b.cpu.map { Int($0) } && a.ramGB.map { Int($0 * 10) } == b.ramGB.map { Int($0 * 10) }
+            && a.exitCode == b.exitCode && a.canPause == b.canPause && a.canStop == b.canStop && a.outDir == b.outDir && a.log == b.log
+    }
     var id: String
     var name: String
     var source: String                       // run | watch | manual | probe name
@@ -40,6 +48,7 @@ struct JobVM: Identifiable, Equatable {
     var message: String? = nil
     var tool: String? = nil
     var eta: Double? = nil
+    var etaRange: (Double, Double)? = nil
     var started: Double = 0
     var ended: Double? = nil
     var thumb: String? = nil
@@ -57,8 +66,12 @@ struct JobVM: Identifiable, Equatable {
     var elapsed: Double { (ended ?? Date().timeIntervalSince1970) - started }
     var etaText: String? {
         guard state == "running", let e = eta else { return nil }
-        return e < 1 ? "finishing" : "\(fmtDuration(e)) left"
+        if e < 1 { return "finishing" }
+        if let r = etaRange, fmtDuration(r.0) != fmtDuration(r.1) { return "about \(fmtRange(r.0, r.1)) left" }
+        return "\(fmtDuration(e)) left"
     }
+    /// Percent to show: a running job never claims 100 % (a finished sub-step isn't the whole job).
+    var percentText: String? { fraction.map { "\(Int(((state == "running" || state == "paused") ? min($0, 0.99) : $0) * 100))%" } }
     var countText: String? {
         guard let d = done else { return nil }
         if unit == "B" {
@@ -72,13 +85,19 @@ struct JobVM: Identifiable, Equatable {
     }
 }
 
-final class Store: ObservableObject {
-    @Published var jobs: [JobVM] = []
-    @Published var finished: [JobVM] = []
-    @Published var queued: [(probe: String, name: String)] = []
+/// Machine readings live apart from the jobs, so a CPU/GPU tick only redraws the meters, not every job card.
+final class SysModel: ObservableObject {
     @Published var sys = SysStats()
     @Published var cpuHist: [Double] = []
     @Published var gpuHist: [Double] = []
+}
+
+final class Store: ObservableObject {
+    let sysModel = SysModel()
+    var windowVisible = true                    // set by the app: when hidden and idle, read the machine less often
+    @Published var jobs: [JobVM] = []
+    @Published var finished: [JobVM] = []
+    @Published var queued: [(probe: String, name: String)] = []
     @Published var thumbs: [String: NSImage] = [:]
     @Published var probeErrors: [String: String] = [:]
     @Published var probePaused: [String: Bool] = [:]
@@ -98,12 +117,36 @@ final class Store: ObservableObject {
     private var watchCounts: [String: (n: Int, newest: String?)] = [:]
     private var probeOut: [String: (jobs: [JobVM], queued: [String], at: Double)] = [:]
     private var probeBusy = Set<String>()
+    private var probeStale = Set<String>()
+    private var probeLastTry: [String: Double] = [:]
     private var probeFinished: [JobVM] = []
     private var thumbKey: [String: String] = [:]
     private var tickN = 0
     private var timer: DispatchSourceTimer?
 
+    private var sleeps: [(from: Double, to: Double)] = []
+    private var sleptAt: Double? = nil
+
+    /// Seconds the machine was awake between two wall-clock times (nothing runs while it sleeps).
+    func awake(from a: Double, to b: Double) -> Double {
+        var t = b - a
+        for s in sleeps where s.to > a && s.from < b { t -= min(b, s.to) - max(a, s.from) }
+        return max(0, t)
+    }
+
     func start() {
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.q.async { self?.sleptAt = Date().timeIntervalSince1970 }
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.q.async {
+                guard let self = self, let a = self.sleptAt else { return }
+                let b = Date().timeIntervalSince1970
+                self.sleeps.append((a, b)); self.sleeps = Array(self.sleeps.suffix(50)); self.sleptAt = nil
+                for k in self.engines.keys { self.engines[k]?.shift(by: b - a) }
+            }
+        }
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(150))
         t.setEventHandler { [weak self] in self?.tick() }
@@ -123,17 +166,27 @@ final class Store: ObservableObject {
 
     // MARK: tick
 
+    private var slowTicks: [(at: Double, ms: Int)] = []
+
     private func tick() {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        defer {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+            if ms > 250 { slowTicks.append((Date().timeIntervalSince1970, ms)); slowTicks = Array(slowTicks.suffix(20)) }
+        }
         tickN += 1
         let now = Date().timeIntervalSince1970
         if tickN % 5 == 1 { reloadConfig() }
-        if tickN % 2 == 1 {
+        let busy = recs.values.contains { $0.rec.state == "running" } || !probeOut.isEmpty
+        let every = busy ? 2 : (windowVisible ? 3 : 10)        // idle and hidden: barely wake up
+        if tickN % every == 1 || procs.isEmpty {
             procs = monitor.processes()
             let s = monitor.read()
+            let m = sysModel
             DispatchQueue.main.async {
-                self.sys = s
-                self.cpuHist = Array((self.cpuHist + [s.cpu]).suffix(150))
-                self.gpuHist = Array((self.gpuHist + [Double(s.gpu ?? 0)]).suffix(150))
+                m.sys = s
+                m.cpuHist = Array((m.cpuHist + [s.cpu]).suffix(150))
+                m.gpuHist = Array((m.gpuHist + [Double(s.gpu ?? 0)]).suffix(150))
             }
         }
         scanJobFiles()
@@ -175,15 +228,15 @@ final class Store: ObservableObject {
             if r.state == "running" {
                 switch r.kind {
                 case "run":
-                    if let w = r.wrapperPid, !pidAlive(w) { r.state = "lost"; r.ended = now; r.message = "the beacon wrapper stopped unexpectedly"; r.save() }
+                    if let w = r.wrapperPid, !pidAlive(w, startedBy: r.started) { r.state = "lost"; r.ended = now; r.message = "the beacon wrapper stopped unexpectedly"; r.save() }
                 case "watch":
                     if let t = r.total, Double(watchCounts[id]?.n ?? 0) >= t { r.state = "done"; r.ended = now; r.done = t; r.save() }
-                    else if let p = r.pid, !pidAlive(p) {
+                    else if let p = r.pid, !pidAlive(p, startedBy: r.started) {
                         let n = watchCounts[id]?.n ?? 0
                         r.state = "failed"; r.ended = now; r.message = "process ended at \(n) of \(fmtCount(r.total ?? 0)) files"; r.save()
                     }
                 default:
-                    if let p = r.pid, !pidAlive(p) { r.state = "lost"; r.ended = now; r.message = "process \(p) ended without reporting"; r.save() }
+                    if let p = r.pid, !pidAlive(p, startedBy: r.started) { r.state = "lost"; r.ended = now; r.message = "process \(p) ended without reporting"; r.save() }
                 }
                 recs[id]?.rec = r
                 vm.state = r.state; vm.ended = r.ended; vm.message = r.message
@@ -192,7 +245,7 @@ final class Store: ObservableObject {
                 let tree = r.kind == "run" ? procs.values.filter { $0.pgid == pid } + processTree(procs, root: pid).filter { $0.pgid != pid }
                                            : processTree(procs, root: pid)
                 if !tree.isEmpty {
-                    vm.cpu = tree.reduce(0) { $0 + $1.cpu } / Double(ProcessInfo.processInfo.activeProcessorCount)
+                    vm.cpu = tree.reduce(0) { $0 + $1.cpu }            // % of one core, like Activity Monitor
                     vm.ramGB = tree.reduce(0) { $0 + $1.rss } / 1_073_741_824
                 }
                 if let main = procs[pid], main.stat.contains("T") { vm.state = "paused" }
@@ -207,7 +260,8 @@ final class Store: ObservableObject {
                 if let f = vm.fraction { e.add(f, at: r.kind == "watch" ? now : max(r.updated, r.started)) }
                 let ours = e.estimate(now: now)
                 engines[id] = e
-                if let own = r.etaSec { vm.eta = max(0, own - (now - r.updated)) } else { vm.eta = ours }
+                if let own = r.etaSec { let at = r.etaAt ?? r.updated; vm.eta = max(0, own - awake(from: at, to: now)) }
+                else { vm.eta = ours; vm.etaRange = e.range(now: now) }
                 if vm.state == "paused" { vm.eta = nil }
                 let limit = (config.stallMinutes.map { $0 * 60 }) ?? max(600, e.meanInterval * 10)
                 vm.stalled = vm.state == "running" && vm.fraction != nil && e.sampleCount >= 2 && now - e.lastChange > limit
@@ -227,13 +281,14 @@ final class Store: ObservableObject {
                 let ours = e.estimate(now: now); engines[j.id] = e
                 if j.eta == nil { j.eta = ours }
                 if probePaused[name] == true { j.state = "paused"; j.eta = nil }
+                if probeStale.contains(name) { j.message = "status unavailable: last known state"; j.eta = nil }
                 vms.append(j)
             }
         }
         let liveProbeIDs = Set(probeOut.values.flatMap { $0.jobs.map(\.id) })
         for (id, st) in lastState where id.hasPrefix("probe:") && !liveProbeIDs.contains(id) && (st == "running" || st == "paused") {
             if let last = lastProbeVM[id] {
-                var f = last; f.state = "done"; f.ended = now; f.eta = nil; f.fraction = last.fraction.map { _ in 1 }
+                var f = last; f.state = "ended"; f.ended = now; f.eta = nil   // the plugin stopped listing it: we don't know how it went
                 probeFinished.insert(f, at: 0); probeFinished = Array(probeFinished.prefix(20))
                 notify(f, event: "finished")
             }
@@ -301,12 +356,17 @@ final class Store: ObservableObject {
             if let x = v.cpu { d["cpu_pct"] = Int(x) }; if let x = v.ramGB { d["ram_gb"] = (x * 10).rounded() / 10 }
             return d
         }
-        let o: [String: Any] = ["jobs": vms.map(j), "finished": fin.prefix(10).map(j), "queued": queued.map { ["source": $0.probe, "name": $0.name] }]
+        var o: [String: Any] = ["jobs": vms.map(j), "finished": fin.prefix(10).map(j), "queued": queued.map { ["source": $0.probe, "name": $0.name] }]
+        let slow = slowTicks.filter { $0.at > now - 600 }
+        if !slow.isEmpty { o["slow_ticks_ms"] = slow.map(\.ms) }            // self-diagnostics: refreshes that took > 250 ms
         guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), d != lastStatus else { return }
         lastStatus = d
         try? d.write(to: Paths.root.appendingPathComponent("status.json"), options: .atomic)
     }
     private var autoOut: [String: (dir: String, n: Int, newest: String?)] = [:]
+    /// Output we count automatically: frames, images, video and audio (not logs, configs or checkpoints).
+    static let mediaExt: Set<String> = ["png", "jpg", "jpeg", "exr", "tif", "tiff", "webp", "hdr", "bmp", "heic", "dpx", "gif",
+                                        "mp4", "mov", "mkv", "webm", "wav", "flac", "mp3", "m4a", "aac", "ogg"]
 
     private func detectOutput(_ r: JobRecord) -> (dir: String, n: Int, newest: String?)? {
         guard let cmd = r.command else { return nil }
@@ -331,7 +391,8 @@ final class Store: ObservableObject {
             var n = 0; var newest: (String, Double)? = nil
             for f in names where !f.hasPrefix(".") {
                 let p = (d as NSString).appendingPathComponent(f)
-                guard let at = try? fm.attributesOfItem(atPath: p), (at[.type] as? FileAttributeType) == .typeRegular,
+                guard Self.mediaExt.contains((f as NSString).pathExtension.lowercased()),
+                      let at = try? fm.attributesOfItem(atPath: p), (at[.type] as? FileAttributeType) == .typeRegular,
                       let m = (at[.modificationDate] as? Date)?.timeIntervalSince1970, m >= since else { continue }
                 n += 1
                 let e = (f as NSString).pathExtension.lowercased()
@@ -370,7 +431,7 @@ final class Store: ObservableObject {
             let e = (f as NSString).pathExtension.lowercased()
             if !allowed.isEmpty && !allowed.contains(e) { continue }
             n += 1
-            if images.contains(e) && e != "exr" && e != "hdr", newest == nil || f > newest! { newest = f }
+            if images.contains(e) && e != "exr" && e != "hdr", newest == nil || f.localizedStandardCompare(newest!) == .orderedDescending { newest = f }
         }
         return (n, newest.map { (dir as NSString).appendingPathComponent($0) })
     }
@@ -381,8 +442,8 @@ final class Store: ObservableObject {
         for p in config.probes ?? [] {
             let iv = max(1, p.interval ?? 3)
             if probeBusy.contains(p.name) { continue }
-            if let last = probeOut[p.name]?.at, now - last < iv { continue }
-            if probeOut[p.name] == nil && probeErrors[p.name] != nil && Int(now) % 15 != 0 { continue }
+            if let last = probeLastTry[p.name], now - last < (probeStale.contains(p.name) || probeErrors[p.name] != nil ? max(iv, 10) : iv) { continue }
+            probeLastTry[p.name] = now
             probeBusy.insert(p.name)
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let r = Self.execProbe(p)
@@ -391,10 +452,15 @@ final class Store: ObservableObject {
                     self.probeBusy.remove(p.name)
                     switch r {
                     case .success(let out):
+                        self.probeStale.remove(p.name)
                         self.probeOut[p.name] = (out.jobs, out.queued, Date().timeIntervalSince1970)
                         DispatchQueue.main.async { self.probeErrors[p.name] = nil; self.probePaused[p.name] = out.paused }
                     case .failure(let e):
-                        self.probeOut[p.name] = nil
+                        // keep showing what we last knew (marked as unavailable), don't treat it as finished
+                        if let old = self.probeOut[p.name] {
+                            if Date().timeIntervalSince1970 - old.at > 300 { self.probeOut[p.name] = nil }
+                            else { self.probeOut[p.name] = (old.jobs, old.queued, old.at); self.probeStale.insert(p.name) }
+                        }
                         DispatchQueue.main.async { self.probeErrors[p.name] = e.msg }
                     }
                 }
@@ -510,7 +576,7 @@ final class Store: ObservableObject {
         let title: String, body: String
         switch event {
         case "done": title = "✓ \(j.name)"; body = "Finished in \(fmtDuration(j.elapsed))."
-        case "finished": title = "✓ \(j.name)"; body = "No longer running (\(j.source))."
+        case "finished": title = "\(j.name)"; body = "No longer running (reported by \(j.source))."
         case "failed": title = "✕ \(j.name) failed"; body = j.exitCode.map { "Exit code \($0) after \(fmtDuration(j.elapsed))." } ?? (j.message ?? "")
         case "cancelled": title = "\(j.name) stopped"; body = "Cancelled after \(fmtDuration(j.elapsed))."
         case "lost": title = "? \(j.name)"; body = j.message ?? "Lost track of this job."

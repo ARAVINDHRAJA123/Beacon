@@ -46,23 +46,42 @@ func dbg(_ s: String) {
 
 // MARK: - style
 
-let accent = Color(red: 0.30, green: 0.68, blue: 1.0)
-let accent2 = Color(red: 0.38, green: 0.92, blue: 0.72)
+func adaptive(_ dark: NSColor, _ light: NSColor) -> Color {
+    Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
+}
+let accent = adaptive(NSColor(red: 0.30, green: 0.68, blue: 1.0, alpha: 1), NSColor(red: 0.05, green: 0.42, blue: 0.82, alpha: 1))
+let accent2 = adaptive(NSColor(red: 0.38, green: 0.92, blue: 0.72, alpha: 1), NSColor(red: 0.08, green: 0.58, blue: 0.40, alpha: 1))
+let amber = adaptive(NSColor(red: 1.0, green: 0.78, blue: 0.25, alpha: 1), NSColor(red: 0.72, green: 0.45, blue: 0.0, alpha: 1))
 
 func stateColor(_ j: JobVM) -> Color {
-    if j.stalled { return .yellow }
+    if j.stalled { return amber }
     switch j.state {
     case "running": return accent
     case "paused": return .orange
     case "done": return .green
     case "failed", "lost": return .red
+    case "ended": return .secondary
     default: return .secondary
     }
 }
 
 func stateText(_ j: JobVM) -> String {
-    if j.stalled { return "stalled" }
-    return j.state == "lost" ? "lost track" : j.state
+    if j.stalled { return "no progress for a while" }
+    switch j.state { case "lost": return "lost track"; case "ended": return "no longer listed"; default: return j.state }
+}
+
+/// A shape for every state, so it reads without color.
+func stateIcon(_ j: JobVM) -> String {
+    if j.stalled { return "exclamationmark.triangle.fill" }
+    switch j.state {
+    case "paused": return "pause.circle.fill"
+    case "done": return "checkmark.circle.fill"
+    case "failed": return "xmark.octagon.fill"
+    case "cancelled": return "stop.circle.fill"
+    case "lost": return "questionmark.circle.fill"
+    case "ended": return "circle.dashed"
+    default: return "circle.fill"
+    }
 }
 
 struct Scaled: ViewModifier {
@@ -157,6 +176,7 @@ struct Glass: NSViewRepresentable {
 // MARK: - small views
 
 struct Bar: View {
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
     let frac: Double?
     var color: Color = accent
     var height: CGFloat = 6
@@ -168,13 +188,11 @@ struct Bar: View {
                     Capsule().fill(LinearGradient(colors: [color, color == accent ? accent2 : color.opacity(0.75)], startPoint: .leading, endPoint: .trailing))
                         .frame(width: max(height, g.size.width * f))
                         .animation(.easeInOut(duration: 0.5), value: f)
+                } else if reduceMotion {
+                    Capsule().fill(color.opacity(0.35)).frame(width: g.size.width * 0.35)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1 / 30)) { tl in
-                        let t = tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
-                        Capsule().fill(LinearGradient(colors: [color.opacity(0), color.opacity(0.85), color.opacity(0)], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: g.size.width * 0.35)
-                            .offset(x: (g.size.width * 1.35) * t - g.size.width * 0.35)
-                    }.clipShape(Capsule())
+                    Shimmer(color: color, width: g.size.width)
+
                 }
             }
         }
@@ -208,10 +226,49 @@ struct Flow: Layout {
     }
 }
 
+/// "Working, amount unknown": a soft highlight sliding along the bar. A Core Animation layer animation: the system's
+/// render server moves it, so the app does no work per frame (a SwiftUI-driven version was the app's largest CPU cost).
+struct Shimmer: NSViewRepresentable {
+    let color: Color; let width: CGFloat
+    final class V: NSView {
+        let g = CAGradientLayer()
+        var tint: NSColor = .controlAccentColor { didSet { setColors() } }
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            g.startPoint = CGPoint(x: 0, y: 0.5); g.endPoint = CGPoint(x: 1, y: 0.5)
+            layer?.addSublayer(g)
+            setColors()
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        func setColors() { g.colors = [tint.withAlphaComponent(0).cgColor, tint.withAlphaComponent(0.85).cgColor, tint.withAlphaComponent(0).cgColor] }
+        override func layout() {
+            super.layout()
+            let w = bounds.width, h = bounds.height
+            layer?.cornerRadius = h / 2
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            g.frame = CGRect(x: -w * 0.35, y: 0, width: w * 0.35, height: h); g.cornerRadius = h / 2
+            CATransaction.commit()
+            g.removeAnimation(forKey: "slide")
+            let a = CABasicAnimation(keyPath: "position.x")
+            a.fromValue = -w * 0.175; a.toValue = w + w * 0.175
+            a.duration = 1.6; a.repeatCount = .infinity
+            g.add(a, forKey: "slide")
+        }
+    }
+    func makeNSView(context: Context) -> V { let v = V(); v.tint = NSColor(color); return v }
+    func updateNSView(_ v: V, context: Context) { v.tint = NSColor(color) }
+}
+
 struct Chip: View {
     let text: String; let color: Color
+    var icon: String? = nil
     var body: some View {
-        Text(text).fs(10, .medium).lineLimit(1)
+        HStack(spacing: 3) {
+            if let i = icon { Image(systemName: i).font(.system(size: 8.5, weight: .bold)) }
+            Text(text).fs(10, .medium).lineLimit(1)
+        }
             .padding(.horizontal, 7).padding(.vertical, 2.5)
             .background(Capsule().fill(color.opacity(0.15)))
             .overlay(Capsule().stroke(color.opacity(0.30), lineWidth: 0.5))
@@ -291,7 +348,7 @@ struct JobView: View {
                 if store.pinned == j.id { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(accent) }
                 Text(j.name).fs(dense ? 12 : 13, .semibold).lineLimit(dense ? 1 : 2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                if let f = j.fraction { Text("\(Int((f * 100).rounded(.down)))%").fs(dense ? 12 : 13, .bold).monospacedDigit() }
+                if let pt = j.percentText { Text(pt).fs(dense ? 12 : 13, .bold).monospacedDigit() }
             }
             Bar(frac: j.fraction, color: stateColor(j), height: dense ? 4 : 6)
             HStack(spacing: 6) {
@@ -311,22 +368,27 @@ struct JobView: View {
                 if !detail.isEmpty {
                     Text(detail.joined(separator: " · ")).fs(10.5, .regular, .monospaced).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                 }
-                HStack(alignment: .top, spacing: 5) {
-                    Flow(spacing: 5) {
-                    if j.state != "running" || j.stalled { Chip(text: stateText(j), color: stateColor(j)) }
+                Flow(spacing: 5) {
+                    if j.state != "running" || j.stalled { Chip(text: stateText(j), color: stateColor(j), icon: stateIcon(j)) }
                     if let t = j.tool { Chip(text: t, color: accent) }
                     if j.isProbe { Chip(text: j.source, color: .secondary) }
                     if let c = j.cpu, j.active { Chip(text: String(format: "CPU %.0f%%", c), color: .secondary) }
                     if let r = j.ramGB, j.active, r >= 0.05 { Chip(text: String(format: "%.1f GB", r), color: .secondary) }
-                    }
-                    Spacer(minLength: 0)
-                    actions.opacity(hover ? 1 : 0.0)
                 }
             }
         }
         .padding(dense ? 8 : 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(hover ? 0.07 : 0.045)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(hover ? 0.08 : 0.055)))
+        .overlay(alignment: .topTrailing) {                 // controls float over the card on hover: nothing reflows
+            if hover && !dense {
+                actions.padding(3).background(.regularMaterial, in: Capsule()).padding(6).transition(.opacity)
+            }
+        }
         .onHover { hover = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(j.name), \(stateText(j))" + (j.percentText.map { ", \($0)" } ?? "") + (j.etaText.map { ", \($0)" } ?? ""))
+        .accessibilityAction(named: j.state == "paused" ? "Resume" : "Pause") { if j.canPause { store.setPaused(j, j.state != "paused") } }
+        .accessibilityAction(named: "Stop") { if j.canStop { confirmStop = true } }
         .contextMenu { menu }
         .alert("Stop “\(j.name)”?", isPresented: $confirmStop) {
             Button("Stop", role: .destructive) { store.stop(j) }
@@ -374,10 +436,10 @@ struct JobView: View {
 // MARK: - system strip
 
 struct SystemView: View {
-    @ObservedObject var store: Store
+    @ObservedObject var m: SysModel
     var detailed: Bool
     var body: some View {
-        let s = store.sys
+        let s = m.sys
         VStack(alignment: .leading, spacing: 7) {
             warnings
             HStack(spacing: 12) {
@@ -389,7 +451,7 @@ struct SystemView: View {
             if detailed {
                 HStack { Caps(t: "LAST 5 MIN"); Spacer()
                     HStack(spacing: 8) { legend("CPU", Color(red: 0.98, green: 0.58, blue: 0.35)); legend("GPU", accent2) } }
-                Spark(series: [(store.cpuHist, Color(red: 0.98, green: 0.58, blue: 0.35)), (store.gpuHist, accent2)])
+                Spark(series: [(m.cpuHist, Color(red: 0.98, green: 0.58, blue: 0.35)), (m.gpuHist, accent2)])
                     .frame(height: 34).background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
                 memoryBar
             }
@@ -398,7 +460,7 @@ struct SystemView: View {
     func legend(_ t: String, _ c: Color) -> some View { HStack(spacing: 3) { Circle().fill(c).frame(width: 5, height: 5); Text(t).fs(9).foregroundStyle(.secondary) } }
 
     @ViewBuilder var warnings: some View {
-        let s = store.sys
+        let s = m.sys
         let w: [(String, Color)] = [
             s.onBattery ? ("On battery" + (s.batteryPct.map { " · \($0)%" } ?? ""), .orange) : nil,
             s.thermal == .serious ? ("Hot: slowing down", .orange) : nil,
@@ -412,7 +474,7 @@ struct SystemView: View {
     }
 
     var memoryBar: some View {
-        let s = store.sys
+        let s = m.sys
         let parts: [(String, Double, Color)] = [("apps", s.memApp, Color(red: 0.35, green: 0.6, blue: 1.0)), ("wired", s.memWired, accent2),
                                                ("compressed", s.memCompressed, .orange), ("cache", s.memCached, Color.primary.opacity(0.25))]
         return VStack(alignment: .leading, spacing: 4) {
@@ -458,14 +520,15 @@ struct RootView: View {
             if let j = j {
                 Text(j.name).fs(12, .semibold).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                 Bar(frac: j.fraction, color: stateColor(j), height: 5).frame(minWidth: 40)
-                if let f = j.fraction { Text("\(Int(f * 100))%").fs(12, .bold).monospacedDigit() }
-                if let e = j.eta, j.state == "running" { Text(fmtDuration(e)).fs(11, .medium).foregroundStyle(accent).lineLimit(1).fixedSize() }
-                else if j.state == "paused" { Text("paused").fs(11, .medium).foregroundStyle(.orange) }
+                if let pt = j.percentText { Text(pt).fs(12, .bold).monospacedDigit() }
+                if j.stalled { Label("stalled", systemImage: "exclamationmark.triangle.fill").fs(11, .medium).foregroundStyle(amber).lineLimit(1).fixedSize() }
+                else if let e = j.eta, j.state == "running" { Text(fmtDuration(e)).fs(11, .medium).foregroundStyle(accent).lineLimit(1).fixedSize() }
+                else if j.state == "paused" { Label("paused", systemImage: "pause.fill").fs(11, .medium).foregroundStyle(.orange).lineLimit(1).fixedSize() }
                 if store.jobs.count > 1 { Text("+\(store.jobs.count - 1)").fs(10.5, .bold).foregroundStyle(.secondary).help("\(store.jobs.count - 1) more running") }
             } else {
                 Text(idleText).fs(12, .medium).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 0)
-                if let g = store.sys.gpu { Text("GPU \(g)%").fs(11, .medium).monospacedDigit().foregroundStyle(.secondary) }
+                PillGPU(m: store.sysModel)
             }
             IconButton(symbol: "chevron.down", help: "Expand") { ui.mode = .card; ui.onModeChange?() }
                 .background(Color.clear)
@@ -549,7 +612,7 @@ struct RootView: View {
                     if store.jobs.count > 4 { Text("+ \(store.jobs.count - 4) more · expand to see all").fs(10.5).foregroundStyle(.secondary) }
                 }
             }
-            if showSystem { SystemView(store: store, detailed: expanded) }
+            if showSystem && (expanded || !store.jobs.isEmpty) { SystemView(m: store.sysModel, detailed: expanded) }
             if !store.queued.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Caps(t: "UP NEXT · \(store.queued.count) QUEUED")
@@ -571,18 +634,53 @@ struct RootView: View {
     }
 
     var empty: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(store.queued.isEmpty ? "Nothing running" : "Idle").fs(16, .semibold).foregroundStyle(.secondary)
-            if store.probeNames.isEmpty && store.finished.isEmpty {
-                Text("Track any command from a terminal:").fs(11).foregroundStyle(.secondary)
-                Text("beacon run -- <your command>").fs(11, .medium, .monospaced).textSelection(.enabled)
-                    .padding(6).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
-            } else if let f = store.finished.first {
+            if let f = store.finished.first {
                 Text("Last: \(f.name) · \(stateText(f)) \(fmtDuration(Date().timeIntervalSince1970 - (f.ended ?? f.started))) ago").fs(11).foregroundStyle(.secondary).lineLimit(2)
             }
+            if store.probeNames.isEmpty && store.finished.count < 3 { Onboarding() }
         }
     }
+}
+
+/// First-run help inside the empty window: try a demo, install the command, copy an example.
+struct Onboarding: View {
+    @State private var cliMsg = cliPath()
+    @State private var copied = false
+    let example = "beacon run -- <your command>"
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { runDemo() } label: { Label("Try a 15-second demo", systemImage: "play.circle.fill").fs(12, .semibold) }
+                .buttonStyle(.borderedProminent).controlSize(.small)
+            Text("Track any command by putting beacon run -- in front of it:").fs(11).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Text(example).fs(11, .medium, .monospaced).textSelection(.enabled).lineLimit(1)
+                Spacer(minLength: 4)
+                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("beacon run -- ", forType: .string); copied = true }
+                    label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 11)) }.buttonStyle(.plain).help("Copy")
+            }
+            .padding(7).background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
+            if cliMsg == nil {
+                Button { cliMsg = installCLI() } label: { Label("Install the beacon command", systemImage: "terminal").fs(11.5, .medium) }
+                    .controlSize(.small)
+            } else if let m = cliMsg, !m.hasPrefix("/") {
+                Text(m).fs(10).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Renders started elsewhere: beacon watch --dir <folder> --total <files>").fs(10).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    func runDemo() {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+        p.arguments = ["demo"]; p.environment = ProcessInfo.processInfo.environment.merging(["BEACON_NO_LAUNCH": "1"]) { $1 }
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+        try? p.run()
+    }
+}
+
+struct PillGPU: View {
+    @ObservedObject var m: SysModel
+    var body: some View { if let g = m.sys.gpu { Text("GPU \(g)%").fs(11, .medium).monospacedDigit().foregroundStyle(.secondary) } }
 }
 
 struct FinishedRow: View {
@@ -591,7 +689,7 @@ struct FinishedRow: View {
     @State private var hover = false
     var body: some View {
         HStack(spacing: 7) {
-            Image(systemName: j.state == "done" ? "checkmark.circle.fill" : j.state == "cancelled" ? "stop.circle.fill" : "xmark.octagon.fill")
+            Image(systemName: stateIcon(j))
                 .font(.system(size: 11)).foregroundStyle(stateColor(j))
             Text(j.name).fs(11).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)

@@ -80,15 +80,21 @@ $B finish $id; sleep 1.5
 ok "finish records done" '[[ "$(field t-api state)" == done ]]'
 
 # 9. a task reporting through printed lines and $BEACON_JOB
-$B run --quiet --name t-explicit -- sh -c 'echo BEACON_STAGE encoding; echo BEACON_PROGRESS 0.4; sleep 2.5; beacon update $BEACON_JOB --msg via-env; sleep 1.5' & sleep 2
+$B run --quiet --name t-explicit -- sh -c 'echo BEACON_STAGE encoding; echo BEACON_PROGRESS 0.4; sleep 2.5; beacon update $BEACON_JOB --msg via-env --progress 0.7; sleep 2.5' & sleep 2
 ok "BEACON_* lines are read" '[[ "$(field t-explicit progress)" == 0.4 && "$(field t-explicit stage)" == encoding ]]' "$(job t-explicit | head -c 200)"
+sleep 2.2
+ok "beacon update from inside the job sticks" '[[ "$(field t-explicit message)" == via-env && "$(field t-explicit progress)" == 0.7 ]]' "$(job t-explicit | head -c 300)"
 wait
 
 # 10. output is passed through unchanged, stdin is passed in
 out=$(printf 'a\nb\n' | $B run --name t-pipe -- cat | od -c | head -2 | tr -s ' ')
 ok "stdin in, output byte-identical" '[[ "$out" == *"a \\n b \\n"* ]]' "$out"
-out=$($B run --name t-tty -- python3 -c "import sys; print(sys.stdout.isatty())")
-ok "the task sees a terminal" '[[ "$out" == True* ]]' "$out"
+out=$($B run --name t-tty -- python3 -c "import sys; print(sys.stderr.isatty())")
+ok "the task's progress channel is a terminal" '[[ "$out" == True* ]]' "$out"
+out=$($B run --name t-ctty -- python3 -c "import os; print(os.tcgetpgrp(2) == os.getpgrp())")
+ok "the task owns its terminal (job control, passwords)" '[[ "$out" == True* ]]' "$out"
+$B run --name t-redirect -- sh -c 'echo data; echo "50% done" >&2' > $T/out.txt 2>/dev/null
+ok "redirected stdout gets only the data" '[[ "$(cat $T/out.txt)" == data ]]' "$(od -c $T/out.txt | head -2)"
 out=$($B run --no-pty --name t-notty -- python3 -c "import sys; print(sys.stdout.isatty())")
 ok "--no-pty gives plain pipes" '[[ "$out" == False* ]]' "$out"
 
@@ -103,6 +109,39 @@ $B run --quiet --name t-render -- sh -c "echo TOTAL_FRAMES 8; for i in 1 2 3 4 5
 d=$(status_of t-render | python3 -c "import json,sys; j=json.load(sys.stdin); print(int(j.get('done',0)), j.get('thumb',''))")
 ok "silent render: frames counted from its output folder" '[[ "$d" == [2-7]\ *render/f_* ]]' "$d"
 wait
+
+# 13. a job isn't over while what it started is still running
+s0=$(date +%s); $B run --quiet --name t-tree -- sh -c '(sleep 2.5; echo late) & echo started'; s1=$(date +%s)
+ok "waits for the job's child processes" '(( s1 - s0 >= 2 ))' "took $((s1 - s0)) s"
+
+# 14. ETA text from the app: tool-reported ETA counts down from when it was printed
+$B run --quiet --name t-eta -- sh -c 'printf " 50%%|#####     | 5/10 [00:05<00:40]\n"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo still working; sleep 0.5; done' & sleep 3.5
+e=$(status_of t-eta | python3 -c "import json,sys; print(json.load(sys.stdin).get('eta_sec',''))")
+ok "log lines don't reset a reported ETA" '[[ -n "$e" ]] && (( e <= 38 ))' "eta=$e"
+wait
+
+# 15. plugins: a probe that fails once keeps the last known job; one that stops listing a job is "ended", not "done"
+TH=$T/home; mkdir -p $TH; S=$T/probe_state
+cat > $T/probe.sh <<'SH'
+#!/bin/sh
+case "$(cat "$1" 2>/dev/null)" in
+  fail) echo "boom" >&2; exit 1 ;;
+  gone) echo '{"jobs": [], "queued": []}' ;;
+  *) echo '{"jobs": [{"name": "render A", "frames": 10, "frames_total": 100}], "queued": ["next"]}' ;;
+esac
+SH
+chmod +x $T/probe.sh; echo ok > $S
+printf '{"probes": [{"name": "flaky", "command": ["%s", "%s"], "interval": 1}]}' $T/probe.sh $S > $TH/config.json
+if [[ -d ../build/BeaconTest.app ]]; then
+  BEACON_HOME=$TH BEACON_NO_LAUNCH=1 ../build/BeaconTest.app/Contents/MacOS/Beacon >/dev/null 2>&1 & TP=$!; sleep 4
+  st() { python3 -c "import json; o=json.load(open('$TH/status.json')); print(json.dumps(o))"; }
+  ok "probe job shows" '[[ "$(st)" == *"render A"* ]]' "$(st | head -c 200)"
+  echo fail > $S; sleep 3
+  ok "a failing probe keeps the last known job (not done)" '[[ "$(st)" == *"render A"* && "$(st)" != *"\"state\": \"done\""* ]]' "$(st | head -c 300)"
+  echo gone > $S; sleep 12
+  ok "a job the probe stops listing is ended, not done" '[[ "$(st)" == *"\"state\": \"ended\""* && "$(st)" != *"\"state\": \"done\""* ]]' "$(st | head -c 400)"
+  kill $TP
+else echo "SKIP  plugin checks (run ./build.sh test once to create the test copy)"; fi
 
 echo "$pass passed, $fail failed"
 rm -rf $T

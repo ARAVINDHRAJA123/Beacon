@@ -81,6 +81,34 @@ func selfTest() -> Int32 {
     p = parse(["working..."], total: 10)
     check("--total without output", p.fraction == nil || near(p.fraction, 0), p.fraction as Any)
 
+    // from the ChatGPT / Gemini reviews
+    p = parse(["Epoch 0:  96%|█████████▌| 96/100 [00:10<00:00]", "Epoch 1:   2%|▏         | 2/100 [00:00<00:10]"])
+    check("next epoch takes over without a 100% line", near(p.fraction, 0.02) && p.stage == "Epoch 1", (p.fraction as Any, p.stage as Any))
+    p = parse(["Training: 40%|████      | 40/100 [00:10<00:15]", "Evaluating: 50%|█████     | 5/10 [00:01<00:01]"])
+    check("eval bar doesn't hijack training", near(p.fraction, 0.4) && (p.stage ?? "").hasPrefix("Evaluating"), (p.fraction as Any, p.stage as Any))
+    p = parse(["100%|██████████| 20/20 [00:03<00:00]", "  5%|▌         | 1/20 [00:00<00:03]"])
+    check("repeated bars count runs", (p.stage ?? "").contains("run 2"), p.stage as Any)
+    p = parse(["Encoding: task 1 of 2, 45.23 % (120.5 fps, avg 118.2 fps, ETA 00h12m34s)"])
+    check("handbrake", near(p.fraction, 0.226, 0.002) && near(p.etaSec, 754), (p.fraction as Any, p.etaSec as Any))
+    p = parse(["120/500 [======>.......] - ETA: 42s - loss: 0.2341 - accuracy: 0.912"])
+    check("keras", near(p.fraction, 0.24) && near(p.etaSec, 42), (p.fraction as Any, p.etaSec as Any))
+    p = parse(["  1,234,567,890  45%  112.34MB/s    0:00:12 (xfr#5, ir-chk=1020/3450)"])
+    check("rsync progress2", near(p.fraction, 0.45) && near(p.etaSec, 12), (p.fraction as Any, p.etaSec as Any))
+    p = parse(["[download]  45.2% of   1.20GiB at   12.34MiB/s ETA 01:23"])
+    check("yt-dlp", near(p.fraction, 0.452) && near(p.etaSec, 83), (p.fraction as Any, p.etaSec as Any))
+    p = parse(["[#408b2a 24MiB/100MiB(24%) CN:1 DL:12MiB ETA:6s]"])
+    check("aria2", near(p.fraction, 0.24) && near(p.etaSec, 6), (p.fraction as Any, p.etaSec as Any))
+    p = parse(["a3ed95caeb02: Downloading [===>   ]  10MB/40MB", "b1c2d3e4f5a6: Downloading [=>     ]  5MB/60MB", "a3ed95caeb02: Pull complete"])
+    check("docker layers add up", near(p.fraction, 45.0 / 100), p.fraction as Any)
+    p = parse(["pulling 6a0746a1ec1a:  45% ▕████   ▏ 2.0 GB/4.0 GB", "pulling 12ab34cd56ef:  10% ▕        ▏ 0.1 GB/1.0 GB"])
+    check("ollama layers add up", near(p.fraction, 2.1 / 5.0), p.fraction as Any)
+    p = parse(["Compiling shaders (4,210/12,500)"])
+    check("thousands separators", near(p.fraction, 4210.0 / 12500), p.fraction as Any)
+    p = parse(["Downloading weights 99%", "\r", "loading model...", "Step 3/10: denoise"])
+    check("a lower source takes over after a finished one", near(p.fraction, 0.3), p.fraction as Any)
+    p = parse([" 50%|█████     | 5/10 [00:05<00:30]"])
+    check("tool ETA stamped when reported", p.etaAt != nil && near(p.etaSec, 30), (p.etaAt as Any, p.etaSec as Any))
+
     // ETA engine: steady progress, a slowdown, a new stage
     var e = EtaEngine()
     for i in 0...50 { e.add(Double(i) / 100, at: Double(i) * 2) }           // 1 % per 2 s, now at 50 % after 100 s
@@ -97,6 +125,19 @@ func selfTest() -> Int32 {
     var e3 = EtaEngine()
     e3.add(0.9, at: 0); e3.add(0.95, at: 10); e3.add(0.05, at: 20)
     check("eta resets on a new stage", e3.estimate(now: 20) == nil)
+
+    var e4 = EtaEngine()
+    for i in 0...20 { e4.add(Double(i) / 100, at: Double(i) * (i % 2 == 0 ? 1 : 5)) }   // uneven pace
+    var e5 = EtaEngine()
+    var t5 = 0.0
+    for i in 1...20 { t5 += (i % 2 == 0 ? 2 : 8); e5.add(Double(i) / 100, at: t5) }
+    check("uneven pace gives a range", e5.range(now: t5) != nil, e5.range(now: t5) as Any)
+    var e6 = EtaEngine()
+    for i in 0...20 { e6.add(Double(i) / 100, at: Double(i) * 3) }
+    let before6 = e6.estimate(now: 60)
+    e6.shift(by: 3600)
+    check("sleep doesn't count", near(e6.estimate(now: 3660), before6 ?? -1, 1), (e6.estimate(now: 3660) as Any, before6 as Any))
+    check("range text", fmtRange(1200, 2100) == "20–35 min", fmtRange(1200, 2100))
 
     // formatting
     check("fmt 59 s", fmtDuration(59) == "59 s"); check("fmt 61 min", fmtDuration(3660) == "1 h 1 min", fmtDuration(3660))
