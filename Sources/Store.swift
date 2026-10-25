@@ -310,7 +310,7 @@ final class Store: ObservableObject {
         for j in done where (j.ended ?? j.started) < now - keep {
             try? FileManager.default.removeItem(at: Paths.job(j.id))
             if let l = j.log, l.hasPrefix(Paths.logs.path) { try? FileManager.default.removeItem(atPath: l) }
-            recs[j.id] = nil
+            recs[j.id] = nil; autoOut[j.id] = nil; thumbKey[j.id] = nil; lastState[j.id] = nil; stallNotified.remove(j.id)
         }
 
         vms.sort { a, b in
@@ -322,12 +322,14 @@ final class Store: ObservableObject {
         let queuedNow = probeOut.sorted { $0.key < $1.key }.flatMap { k, v in v.queued.map { (probe: k, name: $0) } }
 
         // thumbnails: decoded small, off the main thread, only when the file changed
+        let activeIDs = Set(vms.map(\.id) + fin.map(\.id))
         var newThumbs: [String: NSImage] = [:]
         for j in vms where j.thumb != nil {
             let p = j.thumb!
             let key = p + "|" + String((try? FileManager.default.attributesOfItem(atPath: p)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
             if thumbKey[j.id] != key, let img = loadThumb(p, max: 760) { newThumbs[j.id] = img; thumbKey[j.id] = key }
         }
+        for k in thumbKey.keys where !activeIDs.contains(k) { thumbKey[k] = nil }
 
         writeStatus(vms, fin, queuedNow, now)
 
@@ -336,6 +338,7 @@ final class Store: ObservableObject {
             if self.finished != fin { self.finished = Array(fin.prefix(30)) }
             if !(self.queued.map { $0.probe + $0.name } == queuedNow.map { $0.probe + $0.name }) { self.queued = queuedNow }
             if !newThumbs.isEmpty { self.thumbs.merge(newThumbs) { $1 } }
+            for k in self.thumbs.keys where !activeIDs.contains(k) { self.thumbs[k] = nil }
             self.onChange?()
         }
     }
@@ -419,7 +422,7 @@ final class Store: ObservableObject {
             if let have = recs[id], have.mtime == m { continue }
             if var r = JobRecord.load(u) { r.id = id; recs[id] = (r, m) }
         }
-        for id in recs.keys where !seen.contains(id) { recs[id] = nil; engines[id] = nil; watchCounts[id] = nil }
+        for id in recs.keys where !seen.contains(id) { recs[id] = nil; engines[id] = nil; watchCounts[id] = nil; autoOut[id] = nil; thumbKey[id] = nil; lastState[id] = nil; stallNotified.remove(id) }
     }
 
     private func countFiles(_ dir: String, ext: [String]?) -> (n: Int, newest: String?) {
@@ -523,7 +526,7 @@ final class Store: ObservableObject {
         p.arguments = Array(cmd.dropFirst())
         if let c = cwd { p.currentDirectoryURL = URL(fileURLWithPath: (c as NSString).expandingTildeInPath) }
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        p.terminationHandler = { [weak self] _ in self?.q.async { self?.probeOut.removeAll() } }
+        p.terminationHandler = { [weak self] _ in self?.q.async { self?.probeLastTry.removeAll() } }
         try? p.run()
     }
 

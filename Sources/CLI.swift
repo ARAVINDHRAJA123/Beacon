@@ -123,7 +123,6 @@ func cmdRun(_ a: Args) -> Int32 {
     // When our stdout is redirected (`beacon run -- cmd > out.json`), the task's stdout goes straight there, untouched;
     // only stderr (where tools draw progress) passes through Beacon.
     var master: Int32 = -1, slave: Int32 = -1
-    var slavePath = ""
     let stdinTTY = isatty(0) != 0
     let interactive = stdinTTY && tcgetpgrp(0) == getpgrp()       // in the foreground: we may read the keyboard
     let stdoutDirect = isatty(1) == 0
@@ -133,9 +132,7 @@ func cmdRun(_ a: Args) -> Int32 {
     if usePty {
         var ws = winsize()
         if ioctl(1, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 { if ioctl(2, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 { ws = winsize(ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0) } }
-        var name = [CChar](repeating: 0, count: 256)
-        guard openpty(&master, &slave, &name, nil, &ws) == 0 else { die("openpty failed") }
-        slavePath = String(cString: name)
+        guard openpty(&master, &slave, nil, nil, &ws) == 0 else { die("openpty failed") }
         var t = termios(); tcgetattr(slave, &t)
         if !interactive { t.c_lflag &= ~tcflag_t(ECHO) }      // nobody is typing; with a keyboard, the task's own echo setting rules
         t.c_oflag &= ~tcflag_t(ONLCR)                         // keep "\n" as written
@@ -172,6 +169,7 @@ func cmdRun(_ a: Args) -> Int32 {
     env["PYTHONUNBUFFERED"] = env["PYTHONUNBUFFERED"] ?? "1"
     let cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
     let cenv: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { for p in cargs { free(p) }; for p in cenv { free(p) } }
 
     // our own signals are forwarded to the task's process group
     for s in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] { signal(s, SIG_IGN) }
@@ -181,12 +179,16 @@ func cmdRun(_ a: Args) -> Int32 {
     // with a terminal, start through our own `_exec` helper: in its new session it makes the terminal its controlling
     // terminal (TIOCSCTTY), then becomes the command. posix_spawn alone can't do that step.
     let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
-    let hargs: [UnsafeMutablePointer<CChar>?] = usePty ? ([strdup(me), strdup("_exec")] + argv.map { strdup($0) } + [nil]) : cargs
+    let hargs: [UnsafeMutablePointer<CChar>?] = usePty ? ([strdup(me), strdup("_exec")] + cargs) : cargs
+    defer { if usePty { free(hargs[0]); free(hargs[1]) } }
     let rc = usePty ? posix_spawn(&pid, me, &fa, &attr, hargs, cenv) : posix_spawnp(&pid, argv[0], &fa, &attr, cargs, cenv)
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&attr)
     if rc != 0 {
         let why = String(cString: strerror(rc))
         fputs("beacon: cannot run \(argv[0]): \(why)\n", stderr)
+        close(master); close(slave)
+        if stdoutDirect { close(outPipe[0]); close(outPipe[1]) }
+        try? logFH?.close()
         rec.state = "failed"; rec.exitCode = 127; rec.ended = Date().timeIntervalSince1970; rec.message = "could not start: \(why)"
         rec.save(); return 127
     }
@@ -291,7 +293,7 @@ func cmdRun(_ a: Args) -> Int32 {
     func applyPatch() {
         guard let d = try? Data(contentsOf: patchURL), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         try? FileManager.default.removeItem(at: patchURL)
-        let keys = ["progress": "PROGRESS", "total": "TOTAL", "done": "DONE", "stage": "STAGE", "msg": "MSG", "thumb": "THUMB", "eta": "ETA", "unit": "UNIT"]
+        let keys = [("total", "TOTAL"), ("unit", "UNIT"), ("done", "DONE"), ("progress", "PROGRESS"), ("stage", "STAGE"), ("msg", "MSG"), ("thumb", "THUMB"), ("eta", "ETA")]
         parser.with { p in for (k, tag) in keys { if let v = o[k] { p.feed("BEACON_\(tag) \(v)") } } }
     }
 
@@ -546,6 +548,7 @@ func runExecHelper(_ argv: [String]) -> Int32 {
     posix_spawnattr_setsigdefault(&attr, &def)
     posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
     let a: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+    defer { for p in a { free(p) } }
     var pid: pid_t = 0
     let rc = posix_spawnp(&pid, argv[0], nil, &attr, a, environ)
     posix_spawnattr_destroy(&attr)

@@ -244,7 +244,7 @@ final class ProgressParser {
         if let g = m(Self.bKV, line) {
             let v = g[2]
             switch g[1].uppercased() {
-            case "TOTAL": fixedTotal = dn(v); total = fixedTotal; if level < 5 { level = 5 }; frac = nil
+            case "TOTAL": fixedTotal = dn(v); total = fixedTotal; if level < 5 { level = 5; frac = nil } else if done != nil { frac = nil }
             case "DONE": _ = set(5, done: dn(v))
             case "STAGE": stage = v
             case "MSG": message = String(v.prefix(200))
@@ -371,13 +371,15 @@ final class ProgressParser {
         // a bare percentage, unless it is clearly a system or metric reading ("GPU 99%", "loss 12%")
         let ns = line as NSString
         let all = Self.percent.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        var matchedPct = false
         if let x = all.last, let v = Double(ns.substring(with: x.range(at: 1))), v <= 100 {
             let before = ns.substring(to: x.range.location)
             if Self.notProgress.firstMatch(in: before, range: NSRange(location: 0, length: (before as NSString).length)) == nil {
+                matchedPct = true
                 if set(1, frac: v / 100) { etaSec = nil }
             }
         }
-        else { resetIfFinishedBar() }
+        if !matchedPct { resetIfFinishedBar() }
         message = String(line.prefix(200)); changed = true
     }
 

@@ -40,6 +40,10 @@ func selfTest() -> Int32 {
     check("blender 5 log prefix", p.done == 2 && near(p.fraction, 2.0 / 360), (p.done as Any, p.fraction as Any))
     p = parse(["Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 9.1it/s]", "  S1.0 _S1_0_r0t0.wav: 0.91 ok"])
     check("finished download bar doesn't stick at 100%", p.fraction == nil, p.fraction as Any)
+    p = parse(["Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 9.1it/s]", "GPU usage 85% | warming up"])
+    check("finished bar resets even when next line has metric %", p.fraction == nil, p.fraction as Any)
+    p = parse(["BEACON_PROGRESS 0.65", "BEACON_TOTAL 200"])
+    check("BEACON_TOTAL after BEACON_PROGRESS keeps progress", near(p.fraction, 0.65) && p.total == 200, (p.fraction as Any, p.total as Any))
 
     // downloads
     p = parse(["  45 1024M   45  461M    0     0  12.3M      0  0:01:23  0:00:37  0:00:46 12.5M"])

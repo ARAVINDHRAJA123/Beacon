@@ -23,7 +23,10 @@ cat > $APP/Contents/Info.plist <<PL
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PL
-[ -f build/Beacon.icns ] || swift scripts/icon.swift build/icon.iconset >/dev/null && iconutil -c icns build/icon.iconset -o build/Beacon.icns
+if [ ! -f build/Beacon.icns ]; then
+  swift scripts/icon.swift build/icon.iconset >/dev/null
+  iconutil -c icns build/icon.iconset -o build/Beacon.icns
+fi
 cp build/Beacon.icns $APP/Contents/Resources/Beacon.icns
 codesign --force --deep -s - $APP
 if [ "$1" = "test" ]; then            # a separate copy (own settings, own data) for the UI self-test: never touches your window
