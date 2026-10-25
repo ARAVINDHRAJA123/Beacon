@@ -117,4 +117,4 @@ website, and remote or SSH tracking.
 - the full output of the four test suites and the performance numbers;
 - anything you found but didn't fix, ranked P0/P1/P2;
 - the exact commands to undo your work:
-  `git checkout main && git branch -D gemini-work` and `./build.sh install`, or the backup's `restore.sh`.
+  `git checkout master && git branch -D gemini-work` and `./build.sh install`, or the backup's `restore.sh`.
