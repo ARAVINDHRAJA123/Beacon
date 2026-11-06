@@ -180,14 +180,20 @@ struct Bar: View {
     let frac: Double?
     var color: Color = accent
     var height: CGFloat = 6
+    var color2: Color? = nil
+    var sheen = false
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.10))
                 if let f = frac {
-                    Capsule().fill(LinearGradient(colors: [color, color == accent ? accent2 : color.opacity(0.75)], startPoint: .leading, endPoint: .trailing))
+                    let fill = Capsule().fill(LinearGradient(colors: [color, color2 ?? (color == accent ? accent2 : color.opacity(0.75))], startPoint: .leading, endPoint: .trailing))
+                    ZStack {
+                        fill.shadow(color: (color2 ?? color).opacity(0.5), radius: height * 0.9)
+                        if !reduceMotion && sheen { Sheen().clipShape(Capsule()).opacity(0.7) }
+                    }
                         .frame(width: max(height, g.size.width * f))
-                        .animation(.easeInOut(duration: 0.5), value: f)
+                        .animation(.spring(response: 0.9, dampingFraction: 0.85), value: f)
                 } else if reduceMotion {
                     Capsule().fill(color.opacity(0.35)).frame(width: g.size.width * 0.35)
                 } else {
@@ -335,55 +341,16 @@ struct JobView: View {
     @State private var confirmStop = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: dense ? 5 : 8) {
-            if showThumb, let img = store.thumbs[j.id], j.thumb != nil {
-                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 260)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 0.6))
-                    .onTapGesture(count: 2) { if let t = j.thumb { NSWorkspace.shared.open(URL(fileURLWithPath: t)) } }
-                    .help("Double-click to open the latest output")
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if store.pinned == j.id { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(accent) }
-                Text(j.name).fs(dense ? 12 : 13, .semibold).lineLimit(dense ? 1 : 2).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                if let pt = j.percentText { Text(pt).fs(dense ? 12 : 13, .bold).monospacedDigit() }
-            }
-            Bar(frac: j.fraction, color: stateColor(j), height: dense ? 4 : 6)
-            HStack(spacing: 6) {
-                if let e = j.etaText {
-                    Text(e).fs(11, .semibold).foregroundStyle(accent)
-                    if let eta = j.eta, eta > 90 { Text("· done \(fmtClock(Date().timeIntervalSince1970 + eta))").fs(10.5).foregroundStyle(.secondary) }
-                } else if j.state == "running", j.fraction != nil {
-                    Text("estimating…").fs(11).foregroundStyle(.secondary)
-                } else if !j.active {
-                    Text("\(stateText(j)) · took \(fmtDuration(j.elapsed))").fs(11, .medium).foregroundStyle(stateColor(j))
-                }
-                Spacer(minLength: 0)
-                Text(fmtDuration(j.elapsed)).fs(10.5).monospacedDigit().foregroundStyle(.secondary).help("running time")
-            }
-            if !dense {
-                let detail = [j.countText, j.stage, j.message].compactMap { $0 }.filter { !$0.isEmpty }
-                if !detail.isEmpty {
-                    Text(detail.joined(separator: " · ")).fs(10.5, .regular, .monospaced).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
-                }
-                Flow(spacing: 5) {
-                    if j.state != "running" || j.stalled { Chip(text: stateText(j), color: stateColor(j), icon: stateIcon(j)) }
-                    if let t = j.tool { Chip(text: t, color: accent) }
-                    if j.isProbe { Chip(text: j.source, color: .secondary) }
-                    if let c = j.cpu, j.active { Chip(text: String(format: "CPU %.0f%%", c), color: .secondary) }
-                    if let r = j.ramGB, j.active, r >= 0.05 { Chip(text: String(format: "%.1f GB", r), color: .secondary) }
-                }
-            }
-        }
-        .padding(dense ? 8 : 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(hover ? 0.08 : 0.055)))
+        Group { if dense { row } else { hero } }
+        .padding(dense ? 9 : 12)
+        .background(RoundedRectangle(cornerRadius: dense ? 12 : 16, style: .continuous).fill(Color.primary.opacity(hover ? 0.075 : (dense ? 0.035 : 0.05))))
+        .overlay(RoundedRectangle(cornerRadius: dense ? 12 : 16, style: .continuous).stroke(Color.white.opacity(dense ? 0.05 : 0.09), lineWidth: 0.6))
         .overlay(alignment: .topTrailing) {                 // controls float over the card on hover: nothing reflows
             if hover && !dense {
-                actions.padding(3).background(.regularMaterial, in: Capsule()).padding(6).transition(.opacity)
+                actions.padding(3).background(.regularMaterial, in: Capsule()).padding(8).transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
         }
+        .animation(.easeOut(duration: 0.18), value: hover)
         .onHover { hover = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(j.name), \(stateText(j))" + (j.percentText.map { ", \($0)" } ?? "") + (j.etaText.map { ", \($0)" } ?? ""))
@@ -394,6 +361,85 @@ struct JobView: View {
             Button("Stop", role: .destructive) { store.stop(j) }
             Button("Cancel", role: .cancel) {}
         } message: { Text("Sends an interrupt, then terminates if it doesn't exit.") }
+    }
+
+    var steps: Int? {
+        guard let t = j.total, let d = j.done, t >= 2, t <= 24, t == t.rounded(), j.fraction != nil else { return nil }
+        let u = (j.unit ?? "").lowercased()
+        return (u.hasPrefix("step") || u.hasPrefix("stage") || u.isEmpty || t <= 12) && d <= t ? Int(t) : nil
+    }
+
+    var hero: some View {
+        let c = stateGradient(j)
+        return VStack(alignment: .leading, spacing: 11) {
+            if showThumb, let img = store.thumbs[j.id], j.thumb != nil {
+                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                    .id(j.thumb).transition(.opacity)
+                    .onTapGesture(count: 2) { if let t = j.thumb { NSWorkspace.shared.open(URL(fileURLWithPath: t)) } }
+                    .help("Double-click to open the latest output")
+            }
+            HStack(alignment: .center, spacing: 13) {
+                Ring(frac: j.fraction, colors: c, line: 6.5, labelSize: 17).frame(width: 66, height: 66)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        if store.pinned == j.id { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(c.0) }
+                        Text(j.name).fs(14, .semibold, .default).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let st = j.stage, !st.isEmpty { Text(st).fs(11.5, .medium, .default).foregroundStyle(c.0).lineLimit(1) }
+                    timeLine(c)
+                }
+                Spacer(minLength: 0)
+            }
+            if let n = steps, let d = j.done {
+                Steps(done: Int(d), total: n, colors: c, live: j.state == "running")
+            } else if j.fraction != nil {
+                Bar(frac: j.fraction, color: c.0, height: 5, color2: c.1, sheen: j.state == "running")
+            }
+            let detail = [j.countText, j.message].compactMap { $0 }.filter { !$0.isEmpty }
+            if !detail.isEmpty {
+                Text(detail.joined(separator: "  ·  ")).fs(10.5, .regular, .monospaced).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+            }
+            let chips = (j.state != "running" || j.stalled) || j.tool != nil || j.isProbe || (j.active && (j.cpu != nil || (j.ramGB ?? 0) >= 0.05))
+            if chips {
+                Flow(spacing: 5) {
+                    if j.state != "running" || j.stalled { Chip(text: stateText(j), color: stateColor(j), icon: stateIcon(j)) }
+                    if let t = j.tool { Chip(text: t, color: c.0) }
+                    if j.isProbe { Chip(text: j.source, color: .secondary) }
+                    if let cp = j.cpu, j.active { Chip(text: String(format: "CPU %.0f%%", cp), color: .secondary) }
+                    if let r = j.ramGB, j.active, r >= 0.05 { Chip(text: String(format: "%.1f GB", r), color: .secondary) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder func timeLine(_ c: (Color, Color)) -> some View {
+        HStack(spacing: 5) {
+            if let e = j.etaText {
+                Text(e).fs(12, .semibold).foregroundStyle(.primary)
+                if let eta = j.eta, eta > 90 { Text("done \(fmtClock(Date().timeIntervalSince1970 + eta))").fs(11).foregroundStyle(.secondary) }
+            } else if j.state == "running", j.fraction != nil {
+                Text("estimating…").fs(11.5).foregroundStyle(.secondary)
+            } else if !j.active {
+                Text("\(stateText(j)) · took \(fmtDuration(j.elapsed))").fs(11.5, .medium).foregroundStyle(stateColor(j))
+            } else {
+                Text(fmtDuration(j.elapsed)).fs(11.5, .medium).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    var row: some View {
+        let c = stateGradient(j)
+        return HStack(spacing: 9) {
+            Ring(frac: j.fraction, colors: c, line: 3.2, showLabel: false).frame(width: 20, height: 20)
+            Text(j.name).fs(12, .medium, .default).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 4)
+            if let e = j.eta, j.state == "running" { Text(fmtDuration(e)).fs(11).monospacedDigit().foregroundStyle(.secondary) }
+            if let pt = j.percentText { Text(pt).fs(12, .semibold).monospacedDigit().contentTransition(.numericText()) }
+        }
     }
 
     @ViewBuilder var actions: some View {
@@ -442,19 +488,30 @@ struct SystemView: View {
         let s = m.sys
         VStack(alignment: .leading, spacing: 7) {
             warnings
-            HStack(spacing: 12) {
-                Meter(title: "CPU", value: String(format: "%.0f%%", s.cpu), frac: s.cpu / 100, tint: Color(red: 0.98, green: 0.58, blue: 0.35))
-                Meter(title: "GPU", value: s.gpu.map { "\($0)%" } ?? "–", frac: Double(s.gpu ?? 0) / 100, tint: accent2)
-                Meter(title: "MEMORY", value: String(format: "%.1f/%.0f GB", s.memUsed, s.memTotal), frac: s.memUsed / max(s.memTotal, 1),
-                      tint: s.pressure >= 4 ? .red : s.pressure >= 2 ? .orange : Color(red: 0.55, green: 0.52, blue: 1.0))
+            HStack(spacing: 14) {
+                ActivityRings(cpu: s.cpu / 100, gpu: s.gpu.map { Double($0) / 100 }, mem: s.memUsed / max(s.memTotal, 1), size: detailed ? 62 : 50)
+                VStack(alignment: .leading, spacing: 4) {
+                    reading("CPU", String(format: "%.0f%%", s.cpu), moveRing.0)
+                    reading("GPU", s.gpu.map { "\($0)%" } ?? "–", exerRing.0)
+                    reading("Memory", String(format: "%.1f of %.0f GB", s.memUsed, s.memTotal), s.pressure >= 2 ? NSColor.systemOrange : standRing.0)
+                }
+                Spacer(minLength: 0)
             }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.035)))
             if detailed {
                 HStack { Caps(t: "LAST 5 MIN"); Spacer()
-                    HStack(spacing: 8) { legend("CPU", Color(red: 0.98, green: 0.58, blue: 0.35)); legend("GPU", accent2) } }
-                Spark(series: [(m.cpuHist, Color(red: 0.98, green: 0.58, blue: 0.35)), (m.gpuHist, accent2)])
+                    HStack(spacing: 8) { legend("CPU", Color(nsColor: moveRing.0)); legend("GPU", Color(nsColor: exerRing.0)) } }
+                Spark(series: [(m.cpuHist, Color(nsColor: moveRing.0)), (m.gpuHist, Color(nsColor: exerRing.0))])
                     .frame(height: 34).background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
                 memoryBar
             }
+        }
+    }
+    func reading(_ t: String, _ v: String, _ c: NSColor) -> some View {
+        HStack(spacing: 6) {
+            Text(t.uppercased()).fs(9, .bold).tracking(0.6).foregroundStyle(Color(nsColor: c)).frame(width: 52, alignment: .leading)
+            Text(v).fs(12, .semibold).monospacedDigit().contentTransition(.numericText())
         }
     }
     func legend(_ t: String, _ c: Color) -> some View { HStack(spacing: 3) { Circle().fill(c).frame(width: 5, height: 5); Text(t).fs(9).foregroundStyle(.secondary) } }
@@ -475,8 +532,8 @@ struct SystemView: View {
 
     var memoryBar: some View {
         let s = m.sys
-        let parts: [(String, Double, Color)] = [("apps", s.memApp, Color(red: 0.35, green: 0.6, blue: 1.0)), ("wired", s.memWired, accent2),
-                                               ("compressed", s.memCompressed, .orange), ("cache", s.memCached, Color.primary.opacity(0.25))]
+        let parts: [(String, Double, Color)] = [("apps", s.memApp, Color(nsColor: standRing.0)), ("wired", s.memWired, Color(nsColor: standRing.1).opacity(0.7)),
+                                               ("compressed", s.memCompressed, warnA), ("cache", s.memCached, Color.primary.opacity(0.22))]
         return VStack(alignment: .leading, spacing: 4) {
             GeometryReader { g in
                 HStack(spacing: 1) {
@@ -507,25 +564,24 @@ struct RootView: View {
         Group {
             if ui.mode == .pill { pill } else { panel }
         }
-        .background(Glass())
-        .clipShape(RoundedRectangle(cornerRadius: ui.mode == .pill ? 14 : 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: ui.mode == .pill ? 14 : 18, style: .continuous).stroke(Color.primary.opacity(0.14), lineWidth: 0.6))
+        .modifier(Surface(radius: ui.mode == .pill ? 22 : 24, tint: stateGradient(store.primary), aura: store.primary?.active == true))
     }
 
     // pill: one line for the main job
     var pill: some View {
         let j = store.primary
         return HStack(spacing: 9) {
-            Circle().fill(j.map(stateColor) ?? .secondary).frame(width: 7, height: 7)
             if let j = j {
-                Text(j.name).fs(12, .semibold).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-                Bar(frac: j.fraction, color: stateColor(j), height: 5).frame(minWidth: 40)
-                if let pt = j.percentText { Text(pt).fs(12, .bold).monospacedDigit() }
+                Ring(frac: j.fraction, colors: stateGradient(j), line: 3.4, showLabel: false).frame(width: 20, height: 20)
+                Text(j.name).fs(12, .semibold, .default).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                Bar(frac: j.fraction, color: stateGradient(j).0, height: 4, color2: stateGradient(j).1, sheen: j.state == "running").frame(minWidth: 40)
+                if let pt = j.percentText { Text(pt).fs(12.5, .bold).monospacedDigit().contentTransition(.numericText()) }
                 if j.stalled { Label("stalled", systemImage: "exclamationmark.triangle.fill").fs(11, .medium).foregroundStyle(amber).lineLimit(1).fixedSize() }
                 else if let e = j.eta, j.state == "running" { Text(fmtDuration(e)).fs(11, .medium).foregroundStyle(accent).lineLimit(1).fixedSize() }
                 else if j.state == "paused" { Label("paused", systemImage: "pause.fill").fs(11, .medium).foregroundStyle(.orange).lineLimit(1).fixedSize() }
                 if store.jobs.count > 1 { Text("+\(store.jobs.count - 1)").fs(10.5, .bold).foregroundStyle(.secondary).help("\(store.jobs.count - 1) more running") }
             } else {
+                Circle().fill(Color.secondary.opacity(0.6)).frame(width: 7, height: 7)
                 Text(idleText).fs(12, .medium).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 0)
                 PillGPU(m: store.sysModel)
@@ -551,8 +607,12 @@ struct RootView: View {
     var header: some View {
         HStack(spacing: 6) {
             HStack(spacing: 6) {
-            Circle().fill(store.jobs.isEmpty ? Color.secondary : (store.jobs.contains { $0.stalled } ? .yellow : .green)).frame(width: 7, height: 7)
-            Text(store.jobs.isEmpty ? "BEACON" : "BEACON · \(store.jobs.count) RUNNING").fs(9.5, .bold).tracking(1.3).foregroundStyle(.secondary)
+            ZStack {
+                if store.jobs.isEmpty { Circle().fill(Color.secondary.opacity(0.6)) }
+                else { Breathe(color: store.jobs.contains { $0.stalled } ? amber : okA) }
+            }.frame(width: 7, height: 7)
+            Text("Beacon").fs(12.5, .bold, .default)
+            if !store.jobs.isEmpty { Text("\(store.jobs.count) running").fs(11, .medium, .default).foregroundStyle(.secondary).contentTransition(.numericText()) }
             Spacer()
             }
             .overlay(DragArea(onDouble: { ui.mode = .pill; ui.onModeChange?() }).help("Drag to move · double-click for the slim bar"))
