@@ -341,26 +341,35 @@ struct JobView: View {
     @State private var confirmStop = false
 
     var body: some View {
-        Group { if dense { row } else { hero } }
-        .padding(dense ? 9 : 12)
-        .background(RoundedRectangle(cornerRadius: dense ? 12 : 16, style: .continuous).fill(Color.primary.opacity(hover ? 0.075 : (dense ? 0.035 : 0.05))))
-        .overlay(RoundedRectangle(cornerRadius: dense ? 12 : 16, style: .continuous).stroke(Color.white.opacity(dense ? 0.05 : 0.09), lineWidth: 0.6))
-        .overlay(alignment: .topTrailing) {                 // controls float over the card on hover: nothing reflows
-            if hover && !dense {
-                actions.padding(3).background(.regularMaterial, in: Capsule()).padding(8).transition(.opacity.combined(with: .scale(scale: 0.9)))
+        let corner: CGFloat = dense ? 12 : 16
+        let fillOpacity = hover ? 0.075 : (dense ? 0.035 : 0.05)
+        let strokeOpacity = dense ? 0.05 : 0.09
+        let a11yText = "\(j.name), \(stateText(j))" + (j.percentText.map { ", \($0)" } ?? "") + (j.etaText.map { ", \($0)" } ?? "")
+        cardBase(corner: corner, fillOpacity: fillOpacity, strokeOpacity: strokeOpacity)
+            .overlay(alignment: .topTrailing) {                 // controls float over the card on hover: nothing reflows
+                if hover && !dense {
+                    actions.padding(3).background(.regularMaterial, in: Capsule()).padding(8).transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
             }
-        }
-        .animation(.easeOut(duration: 0.18), value: hover)
-        .onHover { hover = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(j.name), \(stateText(j))" + (j.percentText.map { ", \($0)" } ?? "") + (j.etaText.map { ", \($0)" } ?? ""))
-        .accessibilityAction(named: j.state == "paused" ? "Resume" : "Pause") { if j.canPause { store.setPaused(j, j.state != "paused") } }
-        .accessibilityAction(named: "Stop") { if j.canStop { confirmStop = true } }
-        .contextMenu { menu }
-        .alert("Stop “\(j.name)”?", isPresented: $confirmStop) {
-            Button("Stop", role: .destructive) { store.stop(j) }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Sends an interrupt, then terminates if it doesn't exit.") }
+            .animation(.easeOut(duration: 0.18), value: hover)
+            .onHover { hover = $0 }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(a11yText)
+            .accessibilityAction(named: j.state == "paused" ? "Resume" : "Pause") { if j.canPause { store.setPaused(j, j.state != "paused") } }
+            .accessibilityAction(named: "Stop") { if j.canStop { confirmStop = true } }
+            .contextMenu { menu }
+            .alert("Stop “\(j.name)”?", isPresented: $confirmStop) {
+                Button("Stop", role: .destructive) { store.stop(j) }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Sends an interrupt, then terminates if it doesn't exit.") }
+    }
+
+    @ViewBuilder
+    private func cardBase(corner: CGFloat, fillOpacity: Double, strokeOpacity: Double) -> some View {
+        Group { if dense { row } else { hero } }
+            .padding(dense ? 9 : 12)
+            .background(RoundedRectangle(cornerRadius: corner, style: .continuous).fill(Color.primary.opacity(fillOpacity)))
+            .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous).stroke(Color.white.opacity(strokeOpacity), lineWidth: 0.6))
     }
 
     var steps: Int? {
