@@ -109,7 +109,7 @@ func cmdRun(_ a: Args) -> Int32 {
     rec.wrapperPid = getpid(); rec.unit = a.flags["unit"]
     if let t = a.flags["total"] { guard let v = Double(t), v > 0 else { die("--total must be a positive number") }; rec.total = v }
     if let d = a.flags["frames-dir"] {
-        rec.watchDir = (d as NSString).expandingTildeInPath; rec.outDir = rec.watchDir
+        rec.watchDir = absPath(d); rec.outDir = rec.watchDir
         if rec.unit == nil { rec.unit = "files" }
     }
     let quiet = a.bools.contains("quiet"), usePty = !a.bools.contains("no-pty")
@@ -355,7 +355,7 @@ func cmdRun(_ a: Args) -> Int32 {
 func cmdWatch(_ a: Args) -> Int32 {
     guard let dir = a.flags["dir"] else { die("watch needs --dir DIR") }
     guard let t = a.flags["total"].flatMap(Double.init), t > 0 else { die("watch needs --total N (how many files make it complete)") }
-    let path = (dir as NSString).expandingTildeInPath
+    let path = absPath(dir)
     let name = a.flags["name"] ?? (path as NSString).lastPathComponent
     var r = JobRecord(id: JobRecord.newID(name), name: name)
     r.kind = "watch"; r.watchDir = path; r.outDir = path; r.total = t; r.unit = a.flags["unit"] ?? "files"
@@ -566,4 +566,13 @@ func runExecHelper(_ argv: [String]) -> Int32 {
     let sig = status & 0x7f
     if sig != 0 { signal(sig, SIG_DFL); kill(getpid(), sig) }           // die the same way the command did
     return (status >> 8) & 0xff
+}
+
+
+/// A path as given on the command line, made absolute against the current folder (a relative --frames-dir or --dir
+/// otherwise meant "relative to wherever the app happens to run", and the job sat at 0 %).
+func absPath(_ p: String) -> String {
+    let t = (p as NSString).expandingTildeInPath
+    let full = t.hasPrefix("/") ? t : (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(t)
+    return (full as NSString).standardizingPath
 }

@@ -17,6 +17,7 @@ struct BeaconConfig: Codable, Equatable {
     var probes: [ProbeConfig]? = nil
     var notifyCommand: [String]? = nil       // run on finish/fail with BEACON_EVENT, BEACON_NAME, BEACON_STATE, BEACON_DURATION, BEACON_LOG
     var keepFinishedHours: Double? = nil     // forget finished jobs after this long (default 24)
+    var staleHours: Double? = nil            // a `beacon start` job with no owner pid and no update this long is lost (default 6)
     var stallMinutes: Double? = nil          // flag a job whose progress hasn't moved for this long (default: adaptive)
 
     static func load() -> BeaconConfig {
@@ -203,7 +204,9 @@ final class Store: ObservableObject {
 
             // folder watches: the app counts the files
             if let dir = r.watchDir, r.state == "running", tickN % 2 == 1 || watchCounts[id] == nil {
-                watchCounts[id] = countFiles(dir, ext: r.watchExt)
+                // a relative folder means relative to where the job was started, never to the app's own folder
+                let abs = dir.hasPrefix("/") ? dir : ((r.cwd ?? NSHomeDirectory()) as NSString).appendingPathComponent(dir)
+                watchCounts[id] = countFiles((abs as NSString).standardizingPath, ext: r.watchExt)
             }
             if let wc = watchCounts[id], r.watchDir != nil {
                 if r.kind == "watch" || r.fraction == nil {
@@ -237,6 +240,10 @@ final class Store: ObservableObject {
                     }
                 default:
                     if let p = r.pid, !pidAlive(p, startedBy: r.started) { r.state = "lost"; r.ended = now; r.message = "process \(p) ended without reporting"; r.save() }
+                    else if r.pid == nil, now - r.updated > (config.staleHours ?? 6) * 3600 {
+                        // nothing owns it and nothing has reported: a script that died or forgot `beacon finish`
+                        r.state = "lost"; r.ended = now; r.message = "no update for \(Int(config.staleHours ?? 6)) h"; r.save()
+                    }
                 }
                 recs[id]?.rec = r
                 vm.state = r.state; vm.ended = r.ended; vm.message = r.message
@@ -263,8 +270,12 @@ final class Store: ObservableObject {
                 if let own = r.etaSec { let at = r.etaAt ?? r.updated; vm.eta = max(0, own - awake(from: at, to: now)) }
                 else { vm.eta = ours; vm.etaRange = e.range(now: now) }
                 if vm.state == "paused" { vm.eta = nil }
-                let limit = (config.stallMinutes.map { $0 * 60 }) ?? max(600, e.meanInterval * 10)
-                vm.stalled = vm.state == "running" && vm.fraction != nil && e.sampleCount >= 2 && now - e.lastChange > limit
+                // a step-counted job reports milestones minutes apart: judge it on its last sign of life (any update,
+                // stage or message included) and never on fewer than 3 readings
+                let manual = r.kind != "watch" && r.pid == nil
+                let alive = manual ? max(e.lastChange, r.updated) : e.lastChange
+                let limit = (config.stallMinutes.map { $0 * 60 }) ?? max(manual ? 1800 : 600, e.meanInterval * 10)
+                vm.stalled = vm.state == "running" && vm.fraction != nil && e.sampleCount >= (manual ? 3 : 2) && now - alive > limit
                 vms.append(vm)
             } else {
                 engines[id] = nil
@@ -429,13 +440,17 @@ final class Store: ObservableObject {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return (0, nil) }
         let allowed = Set(ext ?? [])
         let images: Set<String> = ["png", "jpg", "jpeg", "exr", "tif", "tiff", "webp", "hdr", "bmp", "heic"]
-        var n = 0; var newest: String? = nil
+        var n = 0, all = 0; var newest: String? = nil
         for f in names where !f.hasPrefix(".") {
             let e = (f as NSString).pathExtension.lowercased()
             if !allowed.isEmpty && !allowed.contains(e) { continue }
+            all += 1
+            // with no --ext, count media (frames, audio, video) so a results.json or log beside them isn't a unit of work
+            if allowed.isEmpty && !Store.mediaExt.contains(e) { continue }
             n += 1
             if images.contains(e) && e != "exr" && e != "hdr", newest == nil || f.localizedStandardCompare(newest!) == .orderedDescending { newest = f }
         }
+        if allowed.isEmpty && n == 0 { n = all }                     // a folder of other files: count them all
         return (n, newest.map { (dir as NSString).appendingPathComponent($0) })
     }
 

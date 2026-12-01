@@ -141,6 +141,10 @@ func selfTest() -> Int32 {
     let before6 = e6.estimate(now: 60)
     e6.shift(by: 3600)
     check("sleep doesn't count", near(e6.estimate(now: 3660), before6 ?? -1, 1), (e6.estimate(now: 3660) as Any, before6 as Any))
+    var e7 = EtaEngine()
+    e7.add(0.25, at: 0); e7.add(0.5, at: 600); e7.add(0.75, at: 900)
+    check("overdue unfinished work has no estimate (never 0 s left)", e7.estimate(now: 900 + 5000) == nil, e7.estimate(now: 5900) as Any)
+    check("on-time estimate still counts down", (e7.estimate(now: 950) ?? 0) > 0, e7.estimate(now: 950) as Any)
     check("range text", fmtRange(1200, 2100) == "20–35 min", fmtRange(1200, 2100))
 
     // formatting

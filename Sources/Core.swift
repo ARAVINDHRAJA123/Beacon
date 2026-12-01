@@ -448,6 +448,7 @@ struct EtaEngine {
     /// Seconds left now, or nil while there isn't enough evidence.
     func estimate(now: Double) -> Double? {
         guard let s = smoothed, let last = samples.last else { return nil }
+        if last.p < 1 && now - last.t > s { return nil }     // overdue: no honest estimate (never "0 s left" on unfinished work)
         return max(0, s - (now - last.t))
     }
 

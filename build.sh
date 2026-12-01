@@ -37,6 +37,10 @@ if [ "$1" = "test" ]; then            # a separate copy (own settings, own data)
   T=build/BeaconTest.app; rm -rf $T; cp -R $APP $T
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.aravindh.beacon.test" $T/Contents/Info.plist
   codesign --force --deep -s - $T 2>/dev/null
+  # every run starts clean: the test copy remembers its frames, and the resize checks grew the pill 60 pt per run until
+  # it hit its 1000 pt cap and the layout checks failed on stale state (2026-11-09)
+  defaults delete com.aravindh.beacon.test > /dev/null 2>&1 || true
+  rm -rf build/testhome
   mkdir -p build/testhome
   BEACON_HOME=$PWD/build/testhome BEACON_NO_LAUNCH=1 $T/Contents/MacOS/Beacon > /dev/null 2>&1 &
   TP=$!; sleep 4

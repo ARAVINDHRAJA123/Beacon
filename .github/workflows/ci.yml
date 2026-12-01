@@ -1,0 +1,17 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-selftest:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Beacon.app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+        run: ./build.sh
+      - name: Run selftest
+        run: ./build/Beacon.app/Contents/MacOS/Beacon selftest
